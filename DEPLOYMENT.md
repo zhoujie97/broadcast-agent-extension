@@ -10,7 +10,7 @@ npm run check
 npm run package:extension
 ```
 
-安装包：`dist/broadcast-agent-extension.zip`。开发时直接加载 `extension/`，或加载 `dist/extension/` 验收发布包。模型为 `deepseek-v4-flash`，聊天和搜索均直连 `https://api.deepseek.com`。
+商店上传包为 `dist/videomind-extension.zip`。开发时可直接加载 `extension/`，发布前可加载 `dist/extension/` 验收。聊天和搜索直连 DeepSeek，补字幕直连阿里云百炼。
 
 ## 旧版服务必须下线
 

@@ -88,6 +88,7 @@ test("status performs no network requests and redirects cannot leak user keys", 
 });
 
 const panelSource = await fs.readFile(new URL("../extension/sidepanel.js", import.meta.url), "utf8");
+const panelStyles = await fs.readFile(new URL("../extension/sidepanel.css", import.meta.url), "utf8");
 const consentGate = panelSource.slice(panelSource.indexOf("async function ensureAiConsent()"), panelSource.indexOf("async function revokeAiConsent()"));
 test("generation UI prompts for a key before consent or generation", async () => {
   let prompts = 0;
@@ -112,31 +113,63 @@ test("configured and consented users pass the generation UI gate", async () => {
   assert.equal(await context.ensureAiConsent(), true);
 });
 
-test("highlight normalization retains only the short-video scenario", () => {
+test("highlight card keeps a long title separate from the top-right timestamp", () => {
+  assert.match(panelSource, /heading\.append\(title, range\)/u);
+  assert.match(panelSource, /card\.append\(heading, originalLabel/u);
+  assert.match(panelStyles, /\.clip-card-heading\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto/su);
+  assert.doesNotMatch(panelStyles, /\.clip-range\s*\{[^}]*position:\s*absolute/su);
+});
+
+test("highlight card aligns copy typography and fills the row with two large actions", () => {
+  assert.match(panelStyles, /\.clip-card-heading h3,\s*\.clip-card-heading \.clip-range\s*\{[^}]*line-height:\s*1\.45/su);
+  assert.match(panelStyles, /\.clip-card \.clip-copy-label\s*\{[^}]*font-size:\s*14px[^}]*font-weight:\s*700/su);
+  assert.match(panelStyles, /\.clip-card \.clip-quote,\s*\.clip-card \.clip-reason\s*\{[^}]*font-size:\s*14px[^}]*line-height:\s*1\.7/su);
+  assert.match(panelStyles, /\.clip-card \.clip-actions\s*\{[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)[^}]*width:\s*100%/su);
+  assert.match(panelStyles, /\.clip-card \.clip-actions button\s*\{[^}]*min-height:\s*44px[^}]*font-size:\s*14px/su);
+});
+
+test("custom highlight range accepts hours, minutes and raw seconds", () => {
+  const start = panelSource.indexOf("function initializeCustomClipRange()");
+  const end = panelSource.indexOf("async function generateClipCandidates()", start);
+  const context = vm.createContext({});
+  vm.runInContext(panelSource.slice(start, end), context);
+  assert.equal(context.parseClipTime("01:02:03"), 3723);
+  assert.equal(context.parseClipTime("02:30"), 150);
+  assert.equal(context.parseClipTime("95"), 95);
+  assert.equal(Number.isNaN(context.parseClipTime("01:72")), true);
+});
+
+test("highlight normalization keeps only the simplified knowledge-slice fields", () => {
   const { context } = setup();
   const result = context.normalizeClipCandidates({ clips: [{
-    title: "转折片段", from: 0, to: 60,
+    title: "转折片段", from: 0, to: 60, valueScore: 88,
+    copyRecommendation: "这段内容解释了关键转折，适合直接分享给关注这一话题的读者。",
     scenarios: [
       { type: "短视频传播", fit: "高", title: "视频标题", advice: "保留转折背景" },
       { type: "深度文章", fit: "高", title: "文章标题", advice: "扩写文章" }
     ]
   }] }, [{ from: 0, to: 60, text: "一段完整的访谈内容。" }]);
-  assert.equal(result.clips[0].scenarios.length, 1);
-  assert.equal(result.clips[0].scenarios[0].type, "短视频传播");
-  assert.equal(result.clips[0].scenarios[0].title, "视频标题");
+  assert.equal(result.clips[0].valueScore, 88);
+  assert.match(result.clips[0].copyRecommendation, /关键转折/);
+  assert.equal("scenarios" in result.clips[0], false);
+  assert.equal("valuePortrait" in result.clips[0], false);
 });
 
-test("copying older highlight results omits the article scenario", () => {
-  const start = panelSource.indexOf("function formatClipPlan(");
-  const end = panelSource.indexOf("async function toggleFavoriteClip", start);
-  const context = vm.createContext({ formatTime: String });
-  vm.runInContext(panelSource.slice(start, end), context);
-  const copy = context.formatClipPlan({ scenarios: [
-    { type: "短视频传播", title: "保留的视频标题", fit: "高", advice: "视频建议" },
-    { type: "深度文章", title: "移除的文章标题", fit: "高", advice: "文章建议" }
-  ] });
-  assert.match(copy, /保留的视频标题/);
-  assert.doesNotMatch(copy, /深度文章|移除的文章标题/);
+test("highlight normalization keeps 30–60 second clips and shortens the displayed quote", () => {
+  const { context } = setup();
+  const longQuote = "真正重要的不是把每件事情都做到完美，而是在有限时间里识别最关键的问题，然后集中精力完成真正能够改变结果的行动，并接受其他部分暂时不够理想。";
+  const result = context.normalizeClipCandidates({ clips: [
+    { title: "太短片段", from: 0, to: 20, quote: longQuote, copyRecommendation: "这是一段长度不合要求的测试文案。", valueScore: 70 },
+    { title: "有效片段", from: 20, to: 65, quote: longQuote, copyRecommendation: "这段话提醒我们把注意力留给真正重要的问题。", valueScore: 90 },
+    { title: "太长片段", from: 65, to: 130, quote: longQuote, copyRecommendation: "这是一段长度不合要求的测试文案。", valueScore: 80 }
+  ] }, [
+    { from: 0, to: 20, text: longQuote },
+    { from: 20, to: 65, text: longQuote },
+    { from: 65, to: 130, text: longQuote }
+  ]);
+  assert.equal(result.clips.length, 1);
+  assert.equal(result.clips[0].title, "有效片段");
+  assert.ok(result.clips[0].quote.length <= 61);
 });
 
 test("transcript edit notification preserves stored and displayed AI results", async () => {
@@ -156,16 +189,104 @@ test("transcript edit notification preserves stored and displayed AI results", a
   assert.match(notice, /已保留/);
 });
 
-test("new highlight output has four scores, per-score reasons and two songs", () => {
+test("new highlight output omits score details, production advice and songs", () => {
   const { context } = setup();
-  const result = context.normalizeClipCandidates({ clips: [{ from: 0, to: 60, title: "片段",
+  const result = context.normalizeClipCandidates({ clips: [{ from: 0, to: 60, title: "片段", valueScore: 76,
+    copyRecommendation: "一段可以直接发布的推荐文案，准确概括其中的核心观点。",
     scores: { emotionalIntensity: 90, depthOfThought: 60, storyTension: 80, spreadPotential: 70, practicalInspiration: 99 },
     scoreReasons: { storyTension: "转折前后的叙述形成冲突，同时保留必要背景。" },
     bgmSuggestions: [1, 2, 3].map(i => ({ title: `歌${i}`, artist: "歌手", reason: "情绪匹配" }))
   }] }, [{ from: 0, to: 60, text: "完整访谈内容" }]);
-  assert.equal(Object.keys(result.clips[0].scores).length, 4);
-  assert.equal(result.clips[0].bgmSuggestions.length, 2);
-  assert.match(result.clips[0].scoreReasons.storyTension, /转折/);
+  assert.equal(result.clips[0].valueScore, 76);
+  assert.equal("scores" in result.clips[0], false);
+  assert.equal("scoreReasons" in result.clips[0], false);
+  assert.equal("bgmSuggestions" in result.clips[0], false);
+});
+
+test("highlight generation requests eight candidates but accepts however many are returned", () => {
+  const generationSource = source.slice(
+    source.indexOf("async function generateClipCandidates(payload = {})"),
+    source.indexOf("function normalizeClipCandidates(")
+  );
+  assert.match(generationSource, /minItems: 1/);
+  assert.match(generationSource, /maxItems: 8/);
+  assert.match(generationSource, /提取8个/);
+  assert.match(generationSource, /发布到小红书、抖音等社交媒体/u);
+  assert.match(generationSource, /1至3句话/);
+  assert.match(generationSource, /认知突破、故事高潮、争议观点之一/);
+  assert.match(generationSource, /每段时长必须控制在30至60秒/u);
+  assert.match(generationSource, /建议1至2句、20至60个汉字/u);
+  assert.match(generationSource, /情绪张力和共情入口/u);
+  assert.doesNotMatch(generationSource, /情绪共鸣|金句传播/);
+
+  const { context } = setup();
+  const segments = Array.from({ length: 4 }, (_, index) => ({
+    from: index * 60,
+    to: (index + 1) * 60,
+    text: `第${index + 1}段完整访谈内容`
+  }));
+  const result = context.normalizeClipCandidates({
+    clips: segments.map((segment, index) => ({
+      from: segment.from,
+      to: segment.to,
+      title: `片段${index + 1}`
+    }))
+  }, segments);
+  assert.equal(result.clips.length, 4);
+});
+
+test("four valid AI highlights pass validation without a retry or local supplementation", () => {
+  const { context } = setup();
+  const segments = Array.from({ length: 12 }, (_, index) => ({
+    from: index * 15,
+    to: (index + 1) * 15,
+    text: `第${index + 1}段谈到一个真正重要的选择，因为它会影响之后的生活方向。`
+  }));
+  const aiResult = context.normalizeClipCandidates({
+    intro: "这些片段整理了访谈里值得反复回看的核心观点。",
+    clips: Array.from({ length: 4 }, (_, index) => ({
+      from: index * 45,
+      to: index * 45 + 45,
+      type: "认知突破",
+      title: `推荐片段${index + 1}`,
+      quote: segments[index * 3].text,
+      copyRecommendation: "有些答案不会立刻出现，但这段话替我们说清了共同的困惑。",
+      valueScore: 90 - index
+    }))
+  }, segments);
+  assert.equal(aiResult.clips.length, 4);
+  assert.deepEqual(Array.from(context.clipCandidateValidationIssues(aiResult)), []);
+  const renderCheck = panelSource.slice(
+    panelSource.indexOf("function isRenderableClipRadar(result)"),
+    panelSource.indexOf("function renderClipCandidates(result)")
+  );
+  assert.match(renderCheck, /\.length >= 1/u);
+  assert.doesNotMatch(renderCheck, /\.length >= 6/u);
+});
+
+test("content map never treats the video publisher as an interviewer fallback", () => {
+  const { context } = setup();
+  const overview = {
+    interviewers: [],
+    interviewees: [{ name: "莫言" }, { name: "余华" }]
+  };
+  context.canonicalizePeopleFromVideo(overview, {
+    title: "今天是世界读书日，莫言与余华和年轻人谈谈心",
+    publisher: "凝神绯红"
+  });
+  assert.deepEqual(Array.from(overview.interviewers), []);
+  assert.deepEqual(
+    Array.from(overview.interviewees, (person) => person.name),
+    ["莫言", "余华"]
+  );
+});
+
+test("content map correction preserves AI-confirmed person deletion", () => {
+  const correctionSource = source.slice(
+    source.indexOf("async function correctOverview(payload = {})"),
+    source.indexOf("async function generateClipCandidates(payload = {})")
+  );
+  assert.doesNotMatch(correctionSource, /canonicalizePeopleFromVideo\(/);
 });
 
 test("remix can identify and apply guests without generating a content map", async () => {
@@ -178,6 +299,8 @@ test("remix can identify and apply guests without generating a content map", asy
     transcriptSegments: [{ text: "嘉宾甲和嘉宾乙" }],
     elements: { identifyRemixGuests: { disabled: false }, remixGuestsStatus: { textContent: "" } },
     ensureAiConsent: async () => true,
+    setModuleBusy: () => {},
+    completeModuleProgress: async () => {},
     videoStorageKey: () => "identifiedPeopleV1:BVtest:1",
     transcriptForAi: () => [{ text: "嘉宾甲和嘉宾乙" }],
     chrome: { runtime: { sendMessage: async message => {
@@ -188,6 +311,7 @@ test("remix can identify and apply guests without generating a content map", asy
     loadSelectedRemix: async () => {}
   });
   vm.runInContext(panelSource.slice(start, end), context);
+  context.sendRecoverableAiRequest = context.chrome.runtime.sendMessage;
   await context.identifyRemixGuests();
   assert.equal(requests.length, 1);
   assert.equal(requests[0].type, "IDENTIFY_REMIX_GUESTS");

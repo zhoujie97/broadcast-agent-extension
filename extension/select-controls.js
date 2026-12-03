@@ -1,7 +1,7 @@
 // Keep native select values as the source of truth for existing generation logic.
 (() => {
   const controls = [];
-  for (const select of document.querySelectorAll('.remix-controls select')) {
+  for (const select of document.querySelectorAll('.remix-controls select, #subtitle-overlay-style')) {
     const field = select.parentElement;
     const label = field.querySelector('span');
     label.id ||= `${select.id}-label`;
@@ -46,6 +46,7 @@
           close();
           sync();
           trigger.focus();
+          select.dispatchEvent(new Event('input', { bubbles: true }));
           select.dispatchEvent(new Event('change', { bubbles: true }));
         });
         list.append(item);

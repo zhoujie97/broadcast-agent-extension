@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sourceDir = path.join(root, "extension");
 const outputDir = path.join(root, "dist", "extension");
-const archivePath = path.join(root, "dist", "broadcast-agent-extension.zip");
+const archivePath = path.join(root, "dist", "videomind-extension.zip");
 const sourceManifest = JSON.parse(await fs.readFile(path.join(sourceDir, "manifest.json"), "utf8"));
 const releaseVersion = String(process.env.RELEASE_VERSION || sourceManifest.version).trim();
 

@@ -1,4 +1,7 @@
 importScripts("person-utils.js", "content-utils.js", "stream-utils.js");
+importScripts("prompts.js");
+importScripts("ai-jobs.js", "publish-store.js", "publish-background.js");
+importScripts("bailian-subtitle-utils.js", "bailian-subtitle-store.js");
 
 const SUPPORTED_VIDEO_URL = /^https:\/\/www\.bilibili\.com\/video\/BV[a-zA-Z0-9]+/;
 const AI_CONFIG = Object.freeze({
@@ -58,7 +61,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       await storageAccessReady;
       await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        files: ["content.js"]
+        files: ["ai-costs.js", "content.js"]
       });
       await togglePanelInTab(tab.id);
       await clearActionError(tab.id);
@@ -66,7 +69,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       console.error("无法打开悬浮面板。", error);
       await showActionError(
         tab.id,
-        `无法打开播客智能阅读助手：${error?.message || "未知错误"}`
+        `无法打开 VideoMind：${error?.message || "未知错误"}`
       );
     }
   }
@@ -96,7 +99,7 @@ async function showActionError(tabId, message) {
 async function clearActionError(tabId) {
   await Promise.all([
     chrome.action.setBadgeText({ tabId, text: "" }),
-    chrome.action.setTitle({ tabId, title: "播客智能阅读助手" })
+    chrome.action.setTitle({ tabId, title: "VideoMind" })
   ]).catch(() => {});
 }
 
@@ -139,10 +142,44 @@ async function removeLegacyTranscriptAiCaches() {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "CLEAR_AI_RECOVERY") {
+    clearAiJobCache().then(() => sendResponse({ ok: true })).catch(error => sendResponse(toFailure(error)));
+    return true;
+  }
+  if (message?.type?.startsWith("PUBLISH_") && message.type !== "PUBLISH_STATUS") {
+    handlePublishMessage(message, sender).then(sendResponse).catch(error => sendResponse(toFailure(error)));
+    return true;
+  }
+  const recoverableActions = {
+    GENERATE_OVERVIEW: generateOverview, GENERATE_CLIP_CANDIDATES: generateClipCandidates,
+    GENERATE_REMIX: generateRemix, GENERATE_FOLLOWUP: generateFollowup,
+    SELECT_COLLAGE_SUBTITLES: selectCollageSubtitles,
+    ASK_PODCAST: askPodcast, CORRECT_OVERVIEW: correctOverview,
+    EXPLAIN_SEGMENT: payload => explainSegment(payload, message.force === true),
+    IDENTIFY_REMIX_GUESTS: async payload => ({ ok: true, people: await identifyInterviewPeople(payload) })
+  };
+  if (message?.requestId && recoverableActions[message.type]) {
+    runRecoverableAiJob(message, () => recoverableActions[message.type](message.payload))
+      .then(sendResponse).catch(error => sendResponse(toFailure(error)));
+    return true;
+  }
   if (message?.type === "LOAD_TRANSCRIPT") {
     loadTranscriptForActiveTab()
       .then(sendResponse)
       .catch((error) => sendResponse(toFailure(error)));
+    return true;
+  }
+
+  if (message?.type === "PREPARE_BAILIAN_SUBTITLES" || message?.type === "SAVE_BAILIAN_SUBTITLES") {
+    const action = message.type === "PREPARE_BAILIAN_SUBTITLES"
+      ? prepareBailianSubtitles
+      : saveBailianSubtitles;
+    action(message, sender).then(sendResponse).catch((error) => sendResponse(toFailure(error)));
+    return true;
+  }
+
+  if (message?.type === "CLEAR_BAILIAN_SUBTITLES") {
+    clearSavedBailianSubtitles(sender).then(sendResponse).catch((error) => sendResponse(toFailure(error)));
     return true;
   }
 
@@ -155,6 +192,46 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message?.type === "GET_PLAYBACK_STATE") {
     getPlaybackState()
+      .then(sendResponse)
+      .catch((error) => sendResponse(toFailure(error)));
+    return true;
+  }
+
+  if (["GET_DANMAKU_STATE", "CLOSE_DANMAKU"].includes(message?.type)) {
+    sendVideoClipCommand(message.type, message).then(sendResponse).catch(error => sendResponse(toFailure(error)));
+    return true;
+  }
+
+  if (message?.type === "PREPARE_COLLAGE_FRAME") {
+    prepareCollageFrame(message.seconds)
+      .then(sendResponse)
+      .catch((error) => sendResponse(toFailure(error)));
+    return true;
+  }
+
+  if (message?.type === "CAPTURE_VIDEO_FRAME") {
+    captureActiveVideoFrame(message.danmakuConfirmed === true)
+      .then(sendResponse)
+      .catch((error) => sendResponse(toFailure(error)));
+    return true;
+  }
+
+  if (message?.type === "PREPARE_VIDEO_CLIP_RECORDING") {
+    sendVideoClipCommand("PREPARE_VIDEO_CLIP_RECORDING", message)
+      .then(sendResponse)
+      .catch((error) => sendResponse(toFailure(error)));
+    return true;
+  }
+
+  if (message?.type === "START_VIDEO_CLIP_PLAYBACK") {
+    sendVideoClipCommand("START_VIDEO_CLIP_PLAYBACK", message)
+      .then(sendResponse)
+      .catch((error) => sendResponse(toFailure(error)));
+    return true;
+  }
+
+  if (message?.type === "CANCEL_VIDEO_CLIP_RECORDING") {
+    sendVideoClipCommand("CANCEL_VIDEO_CLIP_RECORDING", message)
       .then(sendResponse)
       .catch((error) => sendResponse(toFailure(error)));
     return true;
@@ -291,11 +368,60 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-async function loadTranscriptForActiveTab() {
-  const tab = await getActiveBilibiliTab();
+async function loadTranscriptForActiveTab(tab) {
+  tab ??= await getActiveBilibiliTab();
   const pageInfo = parseVideoPage(tab.url);
-  const result = await fetchBilibiliTranscript(pageInfo, tab.title);
+  let result;
+  try {
+    result = await fetchBilibiliTranscript(pageInfo, tab.title);
+  } catch (error) {
+    const video = error.details?.videoForCache;
+    if (!video) throw error;
+    result = await loadSavedBailianSubtitles(video);
+    if (!result) throw error;
+  }
+  return storeTranscriptForTab(tab, result);
+}
 
+async function loadSavedBailianSubtitles(video) {
+  const videoKey = getVideoCacheKey(video);
+  let segments;
+  let readFailed = false;
+  try {
+    segments = await BailianSubtitleStore.get(videoKey);
+  } catch {
+    readFailed = true;
+  }
+  if (segments?.length) return makeBailianTranscript(video, segments, "百炼生成字幕 · 本地缓存");
+
+  const { bailianTranscript } = await chrome.storage.session.get("bailianTranscript");
+  if (bailianTranscript?.segments?.length && getVideoCacheKey(bailianTranscript.video) === videoKey) {
+    try {
+      await BailianSubtitleStore.put(videoKey, bailianTranscript.segments);
+      return makeBailianTranscript(video, bailianTranscript.segments, "百炼生成字幕 · 本地缓存");
+    } catch {
+      return makeBailianTranscript(video, bailianTranscript.segments, "百炼生成字幕 · 本次会话");
+    }
+  }
+  if (readFailed) throw createError("BAILIAN_CACHE_READ_FAILED", "暂时无法读取本地字幕缓存，请重新检测后再试。");
+  return null;
+}
+
+function makeBailianTranscript(video, segments, label = "百炼生成字幕 · 已缓存") {
+  return { ok: true, video, track: { id: "bailian", lan: "", label }, segments: BailianSubtitleUtils.normalizeCues(segments) };
+}
+
+async function clearSavedBailianSubtitles(sender) {
+  if (sender.url !== chrome.runtime.getURL("sidepanel.html")) {
+    throw createError("UNSUPPORTED_PAGE", "请在 VideoMind 面板内清除字幕缓存。");
+  }
+  await BailianSubtitleStore.clear();
+  const { lastTranscript } = await chrome.storage.session.get("lastTranscript");
+  await chrome.storage.session.remove(lastTranscript?.track?.id === "bailian" ? ["bailianTranscript", "lastTranscript"] : "bailianTranscript");
+  return { ok: true };
+}
+
+async function storeTranscriptForTab(tab, result) {
   await chrome.storage.session.set({
     lastTranscript: {
       tabId: tab.id,
@@ -314,6 +440,120 @@ async function loadTranscriptForActiveTab() {
       url: tab.url
     }
   };
+}
+
+async function getBailianSubtitleTab(sender, video) {
+  if (sender.url !== chrome.runtime.getURL("sidepanel.html") || !sender.tab?.id) {
+    throw createError("UNSUPPORTED_PAGE", "请在 VideoMind 面板内生成字幕。");
+  }
+  const tab = await chrome.tabs.get(sender.tab.id);
+  if (SUPPORTED_VIDEO_URL.test(tab.url || "")) {
+    const { bvid, pageNumber } = parseVideoPage(tab.url);
+    if (video?.bvid === bvid && video?.page === pageNumber) return tab;
+  }
+  throw createError("SUBTITLE_VIDEO_CHANGED", "当前视频或分集已切换，请重新检测字幕。");
+}
+
+async function prepareBailianSubtitles({ video }, sender) {
+  const tab = await getBailianSubtitleTab(sender, video);
+  try {
+    return { ok: true, transcript: await loadTranscriptForActiveTab(tab) };
+  } catch (error) {
+    const currentVideo = error.details?.missingSubtitleVideo;
+    if (!currentVideo || getVideoCacheKey(currentVideo) !== getVideoCacheKey(video)) throw error;
+    try {
+      return { ok: true, video: currentVideo, audioUrls: await getBilibiliAudioUrls(tab, currentVideo) };
+    } catch (audioError) {
+      throw createError("BILIBILI_AUDIO_UNAVAILABLE", audioError.code === "BILIBILI_AUDIO_UNAVAILABLE"
+        ? audioError.message
+        : "无法准备 Bilibili 音轨，请重新检测后再试。", { missingSubtitleVideo: currentVideo });
+    }
+  }
+}
+
+async function saveBailianSubtitles({ video, segments }, sender) {
+  const tab = await getBailianSubtitleTab(sender, video);
+  const transcript = makeBailianTranscript(video, requireTranscriptSegments(segments));
+  try {
+    await BailianSubtitleStore.put(getVideoCacheKey(video), transcript.segments);
+  } catch {
+    transcript.track.label = "百炼生成字幕 · 本次会话";
+    await chrome.storage.session.set({ bailianTranscript: transcript });
+  }
+  return storeTranscriptForTab(tab, transcript);
+}
+
+const BILIBILI_AUDIO_DOMAINS = ["bilivideo.com", "bilivideo.cn", "hdslb.com"];
+const BILIBILI_AUDIO_REFERER_RULE = 701;
+
+async function getBilibiliAudioUrls(tab, video) {
+  const playUrl = new URL("https://api.bilibili.com/x/player/playurl");
+  playUrl.search = new URLSearchParams({ bvid: video.bvid, cid: video.cid, fnval: "16" });
+  const fetchDash = async (url) => {
+    const response = await fetch(url, { credentials: "include", cache: "no-store", signal: AbortSignal.timeout(10000) });
+    const payload = await response.json();
+    const tracks = payload.data?.dash?.audio;
+    return response.ok && payload.code === 0 && !payload.data?.is_preview && Array.isArray(tracks) ? tracks : [];
+  };
+  let audio = await fetchDash(playUrl).catch(() => null);
+  if (!audio?.length) {
+    // Recover the player's own request on pages that require signed playback parameters.
+    const [{ result } = {}] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      world: "MAIN",
+      args: [String(video.cid), video.bvid, String(video.aid)],
+      func: (cid, bvid, aid) => {
+        const pageVideo = window.__INITIAL_STATE__?.videoData;
+        const play = window.__playinfo__?.data;
+        if (pageVideo?.bvid === bvid && String(pageVideo.cid) === cid && !play?.is_preview && Array.isArray(play?.dash?.audio)) {
+          return { audio: play.dash.audio };
+        }
+        const request = performance.getEntriesByType("resource").findLast(({ name }) => {
+          const url = new URL(name);
+          return url.origin === "https://api.bilibili.com" && url.pathname === "/x/player/wbi/playurl" &&
+            url.searchParams.get("cid") === cid &&
+            (url.searchParams.get("bvid") === bvid || url.searchParams.get("avid") === aid);
+        });
+        return { playUrl: request?.name || "" };
+      }
+    }).catch(() => []);
+    if (Array.isArray(result?.audio)) audio = result.audio;
+    if (result?.playUrl) {
+      const url = new URL(result.playUrl);
+      if (url.origin === playUrl.origin && url.pathname === "/x/player/wbi/playurl" && url.searchParams.get("cid") === String(video.cid)) {
+        audio = await fetchDash(url).catch(() => null);
+      }
+    }
+  }
+
+  const audioUrls = (audio || [])
+    .filter((track) => track && /^mp4a/i.test(track.codecs || "mp4a"))
+    .sort((left, right) => (left.bandwidth || 0) - (right.bandwidth || 0))
+    .flatMap((track) => [track.baseUrl || track.base_url, ...(track.backupUrl || track.backup_url || [])])
+    .map(normalizeBilibiliMediaUrl)
+    .filter((value) => {
+      if (!value) return false;
+      const url = new URL(value);
+      return !url.username && !url.password && BILIBILI_AUDIO_DOMAINS.some(
+        (domain) => url.hostname === domain || url.hostname.endsWith(`.${domain}`)
+      );
+    });
+  if (!audioUrls.length) throw createError("BILIBILI_AUDIO_UNAVAILABLE", "未能取得当前视频的音轨。请播放视频后重试。");
+
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: [BILIBILI_AUDIO_REFERER_RULE],
+    addRules: [{
+      id: BILIBILI_AUDIO_REFERER_RULE,
+      action: { type: "modifyHeaders", requestHeaders: [{ header: "Referer", operation: "set", value: "https://www.bilibili.com/" }] },
+      condition: {
+        initiatorDomains: [chrome.runtime.id],
+        requestDomains: BILIBILI_AUDIO_DOMAINS,
+        regexFilter: "^https://[^/]+/[^?]*\\.(m4s|m4a)(\\?|$)",
+        resourceTypes: ["xmlhttprequest"]
+      }
+    }]
+  });
+  return [...new Set(audioUrls)];
 }
 
 async function setCorrectedTranscript(payload = {}) {
@@ -489,7 +729,7 @@ async function generateOverview(payload = {}) {
   const transcript = prepareTranscriptForAi(segments, 80000);
   const videoTitle = payload.video?.title || "";
   const webResults = await searchWeb(
-    `${videoTitle.slice(0, 46)} ${payload.video?.publisher || ""} 嘉宾 简介`,
+    `${videoTitle.slice(0, 46)} 背景知识 资料`,
     12
   ).catch(() => []);
   const result = await callAiJson({
@@ -500,6 +740,11 @@ async function generateOverview(payload = {}) {
       properties: {
         oneLiner: { type: "string" },
         summary: { type: "string" },
+        contentType: { type: "string", enum: ["interview", "knowledge"] },
+        topics: { type: "array", items: { type: "string" } },
+        knowledgePath: { type: "array", items: { type: "object", additionalProperties: false,
+          properties: { title: { type: "string" }, explanation: { type: "string" }, from: { type: "number" } },
+          required: ["title", "explanation", "from"] } },
         interviewers: {
           type: "array",
           items: {
@@ -611,11 +856,10 @@ async function generateOverview(payload = {}) {
       },
       required: [
         "oneLiner", "summary", "interviewers", "interviewees",
-        "chapters", "lifeTrajectories", "thoughtFragments"
+        "chapters", "lifeTrajectories", "thoughtFragments", "contentType", "topics", "knowledgePath"
       ]
     },
-    instructions:
-      "你是资深播客编辑与人物叙事研究者。请把完整访谈重组为内容地图，并严格区分三种信息结构。第一，chapters 是节目时间线：按 from 递增，边界只能取自原声文稿已有时间戳，建议6至12章；每章 title 是8至18字的主题题目，insight 是35至70字的一句话提炼，必须说清该章最重要的判断或矛盾，不能只是内容预告；content 是120至240字的主要内容，用一段完整自然的中文说明论证过程、经验和结论，不分点、不编号、不使用项目符号。第二，lifeTrajectories 只能包含 interviewees 中的被采访者，绝对不能为主持人、采访者或其他被提及人物生成轨迹；即使访谈谈到采访者的人生，也必须忽略。人生轨迹不按节目顺序，而按童年、求学、入行、转型、低谷、突破、当下等生命阶段或有可靠证据的年份排序；每位主要被采访者最多生成一条轨迹，在信息充分时给出4至8个事件，personName 必须逐字复制 interviewees 中对应姓名，overview 用一句话概括其人生轨迹，turningPoint 只标记真正改变后续方向的节点。事件若在访谈中明确出现，mentionedAt 使用对应原声文稿时间戳；仅由搜索材料支持时填-1。不得编造年份、经历或因果关系，年份不确定时使用‘职业早期’‘转型阶段’等阶段词；日历月份必须同时包含四位年份，不得返回‘9月’或‘年9月’等缺少年份的时间；period 绝不能返回单独的‘年’‘月’‘日’‘时期’或‘阶段’，资料不足时 events 返回空数组。第三，thoughtFragments 是从具体人物和事件中抽离出的5至8条思想碎片：每条 statement 必须是脱离上下文仍成立、具有解释力的完整观点或陈述，35至80字，尽量包含条件、张力、因果或方法，不得以任何人名、‘他、她、我、他们、嘉宾、主持人’等人物或代词作主语，不得写成‘某某认为’‘某某提到’，也不能只是漂亮但空泛的鸡汤；优先使用‘真正的…’‘当…时…’‘一种选择的代价是…’等能够独立传播的观点结构。lens 用2至6字标记观察角度，如成长、选择、创作、职业、关系、方法论或社会观察。oneLiner 用一句话说明本期最值得看的原因；summary 用150至300字概括主线。必须区分采访者与被采访者：interviewers 只列提问或主持采访的人，interviewees 只列主要回答问题的人。视频标题和 publisher 中的人名采用原字，严禁写成同音字；当字幕与标题冲突时以标题为准。人物简介可以参考搜索结果但不得猜测；sourceLinks 的 URL 必须逐字使用搜索候选中的 URL。不要输出 Markdown 星号。",
+    instructions: contentMapInstructions(),
     input: JSON.stringify({
       videoTitle,
       publisher: payload.video?.publisher || "",
@@ -623,12 +867,14 @@ async function generateOverview(payload = {}) {
       webResults
     }),
     temperature: 0.2,
-    maxTokens: 4800,
+    maxTokens: 8192,
     validateResult: contentMapValidationIssues
   });
   const allowedUrls = new Set(webResults.map((item) => item.url));
-  canonicalizePeopleFromVideo(result, payload.video);
-  await correctPeopleNamesFromTitle(result, payload.video);
+  if (result.contentType !== "knowledge") {
+    canonicalizePeopleFromVideo(result, payload.video);
+    await correctPeopleNamesFromTitle(result, payload.video);
+  } else { result.interviewers = []; result.interviewees = []; result.lifeTrajectories = []; }
   sanitizeUnsupportedContentMapYears(result, [
     videoTitle,
     payload.video?.description || "",
@@ -643,6 +889,7 @@ async function generateOverview(payload = {}) {
       `AI 返回的内容地图不完整：${normalizedIssues.join("；")}。请稍后重试。`
     );
   }
+  if (result.contentType === "knowledge") return { ok: true, overview: result };
   result.interviewers = filterPersonSourceLinks(result.interviewers, allowedUrls)
     .map((person) => validateHighRiskFacts(person, webResults));
   result.interviewees = filterPersonSourceLinks(result.interviewees, allowedUrls)
@@ -658,12 +905,31 @@ async function generateOverview(payload = {}) {
   return { ok: true, overview: result };
 }
 
+async function selectCollageSubtitles(payload = {}) {
+  const candidates = requireTranscriptSegments(payload.segments).map((segment, index) => ({
+    id: String(segment.id ?? index), text: String(segment.text || "").trim(), from: Number(segment.from)
+  })).filter(segment => segment.text && Number.isFinite(segment.from));
+  if (!candidates.length) throw createError("NO_SEGMENTS", "该区间没有可选择的字幕。");
+  if (JSON.stringify(candidates).length > 100000) throw createError("COLLAGE_RANGE_TOO_LONG", "片段过长，请缩短区间后再让 AI 选择字幕。");
+  const count = Math.min(5, candidates.length);
+  const ids = new Set(candidates.map(segment => segment.id));
+  const result = await callAiJson({
+    schemaName: "collage_subtitle_selection",
+    schema: { type: "object", additionalProperties: false, properties: { selectedIds: { type: "array", items: { type: "string" }, minItems: count, maxItems: count } }, required: ["selectedIds"] },
+    instructions: collageSubtitleInstructions(count),
+    input: JSON.stringify({ title: String(payload.title || ""), candidates }),
+    temperature: 0.2, maxTokens: 600,
+    validateResult: value => Array.isArray(value?.selectedIds) && value.selectedIds.length === count && new Set(value.selectedIds).size === count && value.selectedIds.every(id => typeof id === "string" && ids.has(id)) ? [] : ["必须选择指定数量的不同原文 ID，不得添加候选之外的 ID"]
+  });
+  return { ok: true, selectedIds: candidates.filter(segment => result.selectedIds.includes(segment.id)).map(segment => segment.id) };
+}
+
 async function identifyInterviewPeople(payload = {}) {
   const segments = requireTranscriptSegments(payload.segments);
   const transcript = prepareTranscriptForAi(segments, 26000);
   const video = payload.video || {};
   const webResults = await searchWeb(
-    `${String(video.title || "").slice(0, 52)} ${video.publisher || ""} 主持人 嘉宾`,
+    `${String(video.title || "").slice(0, 52)} 核心主题 背景`,
     10
   ).catch(() => []);
   const result = await callAiJson({
@@ -672,6 +938,8 @@ async function identifyInterviewPeople(payload = {}) {
       type: "object",
       additionalProperties: false,
       properties: {
+        contentType: { type: "string", enum: ["interview", "knowledge"] },
+        topics: { type: "array", items: { type: "string" } },
         interviewers: {
           type: "array",
           items: {
@@ -697,10 +965,10 @@ async function identifyInterviewPeople(payload = {}) {
           }
         }
       },
-      required: ["interviewers", "interviewees"]
+      required: ["interviewers", "interviewees", "contentType", "topics"]
     },
     instructions:
-      "你是采访角色识别编辑。仅识别当前视频中实际参与对话的人：interviewers 是主要负责提问、主持或引导话题的人；interviewees 是主要回答、讲述经历或表达观点的嘉宾。只返回人名，不得把节目名、视频标题、主题、机构、组合名或‘主持人、嘉宾’等角色词当成人名。多人访谈必须完整列出每一位主要被采访者，不能只返回第一位。姓名优先逐字采用视频标题和发布者中的写法；字幕与标题发生同音字冲突时以标题为准。不要把被谈到但没有参与本期对话的人列入。role 只写简短的本期角色，如‘采访者’‘被采访者’。",
+      "先根据稿本识别内容类型：有人物采访问答、以受访者经历观点为主时 contentType=interview；科普、课程、教程、演讲、知识讲解等非人物专访为 knowledge。topics 必须提取2至4个真实核心主题，每个2至12字，适合检索，不能用人名代替主题。knowledge 的 interviewers 和 interviewees 均返回空数组，不得把讲师或视频作者虚构为受访嘉宾。interview 时只识别实际参与对话者：interviewers 是主要提问者，interviewees 是主要回答者；不得把主题、机构、角色词或被谈及的人列入。姓名优先采用标题中的原字，不猜测同音字。",
     input: JSON.stringify({
       videoTitle: video.title || "",
       publisher: video.publisher || "",
@@ -711,12 +979,14 @@ async function identifyInterviewPeople(payload = {}) {
     temperature: 0,
     maxTokens: 1200,
     validateResult: (value) => {
+      if (value?.contentType === "knowledge") return Array.isArray(value.topics) && value.topics.some(topic => String(topic).trim().length >= 2) ? [] : ["缺少知识主题"];
       const people = Array.isArray(value?.interviewees) ? value.interviewees : [];
       return people.some((person) => ContentUtils.isPlausiblePersonName(person?.name))
         ? []
         : ["没有识别到有效的被采访者姓名"];
     }
   });
+  if (result.contentType === "knowledge") return { contentType: "knowledge", topics: result.topics, interviewers: [], interviewees: [] };
   const interviewerNames = new Set();
   const toProfiles = (people, fallbackRole) => (Array.isArray(people) ? people : [])
     .filter((person) => ContentUtils.isPlausiblePersonName(person?.name))
@@ -753,7 +1023,7 @@ async function identifyInterviewPeople(payload = {}) {
       "暂时无法从标题和智能稿本中可靠识别被采访者，请稍后重试。"
     );
   }
-  return { interviewers, interviewees };
+  return { contentType: "interview", topics: result.topics || [], interviewers, interviewees };
 }
 
 async function correctOverview(payload = {}) {
@@ -816,8 +1086,7 @@ async function correctOverview(payload = {}) {
   }
 
   const corrected = decision.correctedOverview;
-  canonicalizePeopleFromVideo(corrected, video);
-  await correctPeopleNamesFromTitle(corrected, video);
+  if (corrected.contentType !== "knowledge") await correctPeopleNamesFromTitle(corrected, video);
   sanitizeUnsupportedContentMapYears(corrected, [
     video.title || "",
     video.description || "",
@@ -833,7 +1102,7 @@ async function correctOverview(payload = {}) {
     );
   }
   const [enriched] = await Promise.all([
-    enrichPeople(corrected, video, transcript, webResults).catch(() => null),
+    corrected.contentType === "knowledge" ? null : enrichPeople(corrected, video, transcript, webResults).catch(() => null),
     enrichMissingLifePeriods(corrected, webResults).catch(() => {})
   ]);
   if (enriched) {
@@ -860,8 +1129,8 @@ async function generateClipCandidates(payload = {}) {
         intro: { type: "string" },
         clips: {
           type: "array",
-          minItems: 8,
-          maxItems: 10,
+          minItems: 1,
+          maxItems: 8,
           items: {
             type: "object",
             additionalProperties: false,
@@ -871,64 +1140,12 @@ async function generateClipCandidates(payload = {}) {
               type: { type: "string" },
               title: { type: "string" },
               quote: { type: "string" },
-              scores: {
-                type: "object",
-                additionalProperties: false,
-                properties: {
-                  emotionalIntensity: { type: "number" },
-                  depthOfThought: { type: "number" },
-                  storyTension: { type: "number" },
-                  spreadPotential: { type: "number" }
-                },
-                required: ["emotionalIntensity", "depthOfThought", "storyTension", "spreadPotential"]
-              },
-              scoreReasons: {
-                type: "object", additionalProperties: false,
-                properties: {
-                  emotionalIntensity: { type: "string" }, depthOfThought: { type: "string" },
-                  storyTension: { type: "string" }, spreadPotential: { type: "string" }
-                },
-                required: ["emotionalIntensity", "depthOfThought", "storyTension", "spreadPotential"]
-              },
-              valuePortrait: { type: "string" },
-              whyRecommended: { type: "string" },
-              signals: { type: "array", items: { type: "string" } },
-              scenarios: {
-                type: "array",
-                minItems: 1,
-                maxItems: 1,
-                items: {
-                  type: "object",
-                  additionalProperties: false,
-                  properties: {
-                    type: { type: "string", enum: ["短视频传播"] },
-                    title: { type: "string" },
-                    advice: { type: "string" }
-                  },
-                  required: ["type", "title", "advice"]
-                }
-              },
-              topics: { type: "array", items: { type: "string" } },
-              bgmSuggestions: {
-                type: "array",
-                minItems: 2,
-                maxItems: 2,
-                items: {
-                  type: "object",
-                  additionalProperties: false,
-                  properties: {
-                    title: { type: "string" },
-                    artist: { type: "string" },
-                    reason: { type: "string" }
-                  },
-                  required: ["title", "artist", "reason"]
-                }
-              }
+              copyRecommendation: { type: "string" },
+              tags: { type: "array", maxItems: 5, items: { type: "string" } },
+              valueScore: { type: "number" }
             },
             required: [
-              "from", "to", "type", "title", "quote", "scores", "valuePortrait",
-              "whyRecommended", "signals", "scenarios", "scoreReasons",
-              "topics", "bgmSuggestions"
+              "from", "to", "type", "title", "quote", "copyRecommendation", "valueScore"
             ]
           }
         }
@@ -936,24 +1153,19 @@ async function generateClipCandidates(payload = {}) {
       required: ["intro", "clips"]
     },
     instructions:
-      "你是短视频传播与剪辑分析师。请从完整原声文稿中识别8至10个彼此不重复、最适合剪辑为短视频传播的关键片段。type 必须且只能是情绪共鸣、认知突破、金句传播、故事高潮、争议观点之一。每个区间应包含必要背景、观点展开和自然收尾，通常30至180秒；from 和 to 必须取自逐字稿已有时间边界。四项 scores 均为0至100：emotionalIntensity评估情绪浓度，depthOfThought评估思考深度，storyTension评估故事冲突、转折与叙事张力，spreadPotential评估传播与讨论潜力。scoreReasons 必须逐项解释四个评分，每项40至80字，结合本片段具体原句、情绪转折或上下文说明得分依据与不足，不能只复述分数或泛泛夸赞，不得编造证据。valuePortrait 用一句自然中文概括该片段的内容人格，例如‘这是一个高情绪、高故事、高共鸣的转折片段，更适合需要心理支持与人生经验的观众’，不要复述分数。whyRecommended 用一段话说明推荐逻辑；signals 从观点转折、个人经历、情绪变化、普适价值、具体案例、冲突张力、表达凝练等信号中选择2至5项。scenarios 必须且只包含一个短视频传播场景，禁止深度文章场景；不输出适配度，给出推荐标题和简短剪辑传播建议（包括开场钩子、画面取舍、镜头衔接、字幕重点和收尾），只能基于字幕提出可选剪辑方案，不得声称看到未提供的画面；advice 为80至150字，不要出现任何平台名称。topics 和 bgmSuggestions 仅服务于短视频场景。每个片段必须推荐两首彼此不同、真实存在且可在抖音搜索的歌曲。title 必须填写歌曲正式名称，artist 必须填写准确歌手或音乐人；reason 只说明歌曲的情绪、节奏和内容气质为什么适合当前片段，不要给出任何切入时间、播放位置、使用步骤或‘高潮处播放’之类的建议。优先选择辨识度较高、适合作为短视频背景音乐且容易按歌名与歌手检索的歌曲，但不要声称歌曲当前热门，不得编造歌名或歌手。quote 必须是文稿原句。不得为了制造爆点夸大、歪曲或拼接人物原意。intro 应概括本期内容价值分布，而不是宣传口号。",
+      "从完整原声文稿中提取8个彼此不重复、值得回看和分享的知识片段。type 必须且只能是认知突破、故事高潮、争议观点之一。每段时长必须控制在30至60秒，既保留理解观点所需的最少背景，也要尽快进入核心表达；from 和 to 必须取自逐字稿已有时间边界。title 是简洁准确的切片题目。quote 只摘录片段中最精华、最能独立成立的连续原话，建议1至2句、20至60个汉字，不得把整段逐字稿全部放入 quote，不得拼接或改写。copyRecommendation 是用户本人把这段访谈发布到小红书、抖音等社交媒体时可以直接使用的1至3句话。文案要有真实的人味、情绪张力和共情入口：可以从一个普遍困惑、生活瞬间、反常识判断或听后余味切入，再自然落到谈话的核心观点；语言要优美、顺口、有画面感，允许适度留白、设问或引用出处可靠的名句，让读者产生‘这也说中了我’或‘想听听这段’的感受。不要写成编辑推荐、内容分析、硬广、夸张标题党或机械口号，不冒充受访者，不编造经历、事实或名人引语，不必提及平台，也不要机械添加话题标签。8条文案的句式和切入角度应有变化，避免都用‘听完这段’开头。valueScore 为0至100的综合推荐分，只用于排序。不得夸大、歪曲或编造人物原意。intro 用一两句话说明本期提取了哪些值得回看与分享的知识内容，不写营销口号或制作建议。",
     input: JSON.stringify({
+      tagGuidance: "每个片段在 tags 中提供3至5个适合社交平台的中文话题词，不带#，每个2至12字，紧扣谈话主题；不编造人物、不蹭无关热点。文案和标签分开输出。",
       videoTitle: payload.video?.title || "",
       duration: Number(payload.video?.duration) || null,
       transcript
     }),
     temperature: 0.3,
-    maxTokens: 6500,
+    maxTokens: 3200,
     validateResult: clipCandidateValidationIssues
   });
 
   const normalized = normalizeClipCandidates(result, segments);
-  if (normalized.clips.length < 5) {
-    throw createError(
-      "AI_CLIP_RESULT_INCOMPLETE",
-      "AI 返回的有效高光区间不足 5 个，结果未保存。请稍后重试。"
-    );
-  }
   return {
     ok: true,
     clips: normalized
@@ -978,7 +1190,8 @@ function normalizeClipCandidates(result, segments) {
     const requestedTo = Math.min(lastTo, Math.max(requestedFrom, Number(raw.to) || requestedFrom));
     const from = nearestBoundary(requestedFrom);
     const to = nearestBoundary(requestedTo);
-    if (!(to > from + 3)) continue;
+    const clipDuration = to - from;
+    if (clipDuration < 30 || clipDuration > 60) continue;
     const rangeKey = `${Math.round(from)}:${Math.round(to)}`;
     if (seen.has(rangeKey)) continue;
     seen.add(rangeKey);
@@ -992,78 +1205,55 @@ function normalizeClipCandidates(result, segments) {
     const compactQuote = requestedQuote.replace(/[\s，。！？、；：“”‘’（）()《》…—-]/gu, "");
     const verifiedQuote = compactQuote.length >= 4 && compactSource.includes(compactQuote)
       ? requestedQuote
-      : `${sourceText.slice(0, 76)}${sourceText.length > 76 ? "…" : ""}`;
-    const scoreKeys = [
-      "emotionalIntensity", "depthOfThought", "storyTension",
-      "spreadPotential"
-    ];
-    const legacyScoreKeys = {
-      emotionalIntensity: "emotionalImpact",
-      depthOfThought: "cognitiveValue",
-      storyTension: "completeness",
-      spreadPotential: "spreadPotential"
-    };
-    const scores = Object.fromEntries(scoreKeys.map((key) => [
-      key,
-      Math.round(Math.min(100, Math.max(
-        0,
-        Number(raw.scores?.[key] ?? raw.scores?.[legacyScoreKeys[key]]) || 0
-      )))
-    ]));
-    const valueScore = Math.round(
-      scores.emotionalIntensity * 0.20 +
-      scores.depthOfThought * 0.20 +
-      scores.storyTension * 0.25 +
-      scores.spreadPotential * 0.35
-    );
-    const allowedTypes = ["情绪共鸣", "认知突破", "金句传播", "故事高潮", "争议观点"];
+      : sourceText;
+    const legacyScores = raw.scores || {};
+    const legacyValueScore =
+      (Number(legacyScores.emotionalIntensity ?? legacyScores.emotionalImpact) || 0) * 0.20 +
+      (Number(legacyScores.depthOfThought ?? legacyScores.cognitiveValue) || 0) * 0.20 +
+      (Number(legacyScores.storyTension ?? legacyScores.completeness) || 0) * 0.25 +
+      (Number(legacyScores.spreadPotential) || 0) * 0.35;
+    const valueScore = Math.round(Math.min(100, Math.max(
+      0,
+      Number(raw.valueScore) || legacyValueScore
+    )));
+    const allowedTypes = ["认知突破", "故事高潮", "争议观点"];
     const type = allowedTypes.includes(raw.type) ? raw.type : "认知突破";
-    const scenarioTypes = ["短视频传播"];
-    const scenariosByType = new Map(
-      (Array.isArray(raw.scenarios) ? raw.scenarios : [])
-        .filter((scenario) => scenarioTypes.includes(scenario?.type))
-        .map((scenario) => [scenario.type, scenario])
-    );
     clips.push({
       id: `clip-${Math.round(from)}-${Math.round(to)}-${index}`,
       from,
       to,
       type,
       valueScore,
-      scores,
-      scoreReasons: Object.fromEntries(scoreKeys.map(key => [key, String(raw.scoreReasons?.[key] || "").trim()])),
-      valuePortrait: String(raw.valuePortrait || "这是一段兼具思考与传播价值的访谈内容，适合进一步观看和再利用。").trim(),
       title: String(raw.title || "未命名片段").trim(),
-      quote: verifiedQuote,
-      whyRecommended: String(raw.whyRecommended || "该片段包含可复用的核心观点。 ").trim(),
-      signals: (Array.isArray(raw.signals) ? raw.signals : [])
-        .map((signal) => String(signal || "").trim()).filter(Boolean).slice(0, 5),
-      scenarios: scenarioTypes.map((scenarioType) => {
-        const scenario = scenariosByType.get(scenarioType) || {};
-        return {
-          type: scenarioType,
-          title: String(scenario.title || raw.title || "未命名内容").trim(),
-          advice: String(scenario.advice || "可根据目标受众补充背景后使用。").trim()
-        };
-      }),
-      topics: (Array.isArray(raw.topics) ? raw.topics : [])
-        .map((topic) => String(topic || "").replace(/^#+/u, "").trim())
-        .filter(Boolean).slice(0, 6),
-      bgmSuggestions: (Array.isArray(raw.bgmSuggestions)
-        ? raw.bgmSuggestions
-        : []).map((bgm) => ({
-        title: String(bgm?.title || "").trim(),
-        artist: String(bgm?.artist || "").trim(),
-        reason: String(bgm?.reason || "").trim()
-      })).filter((bgm) => bgm.title && bgm.artist).slice(0, 2)
+      quote: conciseHighlightQuote(verifiedQuote),
+      tags: [...new Set((Array.isArray(raw.tags) ? raw.tags : []).map(tag => String(tag).replace(/[^\p{L}\p{N}_]/gu, "").slice(0, 20)).filter(Boolean))].slice(0, 5),
+      copyRecommendation: String(
+        raw.copyRecommendation || raw.whyRecommended || "有些话不是给出答案，而是替我们说出了那些一直没能讲清的感受。值得停下来，认真听一听。"
+      ).trim()
     });
   }
   clips.sort((a, b) => b.valueScore - a.valueScore || a.from - b.from);
   return {
-    version: 6,
-    intro: String(result?.intro || "AI 已按短视频传播价值整理关键片段与剪辑建议。"),
-    clips: clips.slice(0, 10)
+    version: 7,
+    intro: String(result?.intro || "已从本期内容中整理出值得回看与分享的知识片段。"),
+    clips: clips.slice(0, 8)
   };
+}
+
+function conciseHighlightQuote(value, maximumLength = 60) {
+  const text = String(value || "").replace(/\s+/gu, " ").trim();
+  if (text.length <= maximumLength) return text;
+  const window = text.slice(0, maximumLength);
+  const punctuationIndex = Math.max(
+    window.lastIndexOf("。"),
+    window.lastIndexOf("！"),
+    window.lastIndexOf("？"),
+    window.lastIndexOf("；")
+  );
+  const excerpt = punctuationIndex >= 20
+    ? window.slice(0, punctuationIndex + 1)
+    : window;
+  return `${excerpt.replace(/[，、；：\s]+$/gu, "")}…`;
 }
 
 function clipCandidateValidationIssues(result) {
@@ -1072,39 +1262,27 @@ function clipCandidateValidationIssues(result) {
     return ["结果不是对象"];
   }
   if (String(result.intro || "").trim().length < 12) {
-    issues.push("缺少内容价值总览");
+    issues.push("缺少知识切片介绍");
   }
   const clips = Array.isArray(result.clips) ? result.clips : [];
   const validClips = clips.filter((clip) =>
     Number.isFinite(Number(clip?.from)) &&
     Number.isFinite(Number(clip?.to)) &&
-    Number(clip.to) > Number(clip.from) + 3 &&
+    Number(clip.to) - Number(clip.from) >= 30 &&
+    Number(clip.to) - Number(clip.from) <= 60 &&
     String(clip?.title || "").trim().length >= 4 &&
-    String(clip?.whyRecommended || "").trim().length >= 12 &&
-    ["emotionalIntensity", "depthOfThought", "storyTension", "spreadPotential"].every(key => String(clip.scoreReasons?.[key] || "").trim().length >= 12) &&
-    Array.isArray(clip?.bgmSuggestions) &&
-    clip.bgmSuggestions.filter((bgm) =>
-      String(bgm?.title || "").trim() &&
-      String(bgm?.artist || "").trim() &&
-      String(bgm?.reason || "").trim() &&
-      !containsBgmUsageInstruction(bgm.reason)
-    ).length === 2
+    String(clip?.quote || "").trim().length >= 4 &&
+    String(clip?.copyRecommendation || "").trim().length >= 12 &&
+    Number.isFinite(Number(clip?.valueScore))
   );
-  if (validClips.length < 6) {
-    issues.push(`有效高光区间不足 6 个（当前 ${validClips.length} 个）`);
+  if (validClips.length === 0) {
+    issues.push("没有可用的高光区间");
   }
   return issues;
 }
 
-function containsBgmUsageInstruction(reason) {
-  return /(?:切入|进入时机|播放位置|开始播放|高潮处|在.{0,18}(?:时|处|后)(?:开始)?播放)/u.test(
-    String(reason || "")
-  );
-}
-
 function canonicalizePeopleFromVideo(overview, video = {}) {
   const title = String(video.title || "");
-  const publisher = String(video.publisher || "").trim();
   const titleHints = extractPeopleHintsFromTitle(title);
   const guestHint = titleHints.interviewee ||
     title.match(/(?:听|访谈|对话)([\p{Script=Han}]{2,4})(?:讲|聊|谈|：|:|\s)/u)?.[1];
@@ -1112,34 +1290,11 @@ function canonicalizePeopleFromVideo(overview, video = {}) {
   if (guestHint && (!Array.isArray(overview.interviewees) || overview.interviewees.length === 0)) {
     overview.interviewees = [emptyPersonProfile(guestHint, "被采访者")];
   }
-  if (guestHint && Array.isArray(overview.interviewees) && overview.interviewees.length === 1) {
-    overview.interviewees[0].name = guestHint;
-  }
   if (
     interviewerHint &&
     (!Array.isArray(overview.interviewers) || overview.interviewers.length === 0)
   ) {
     overview.interviewers = [emptyPersonProfile(interviewerHint, "采访者")];
-  }
-  if (
-    interviewerHint &&
-    Array.isArray(overview.interviewers) &&
-    overview.interviewers.length === 1
-  ) {
-    overview.interviewers[0].name = interviewerHint;
-  }
-  if (
-    /^[\p{Script=Han}]{2,4}$/u.test(publisher) &&
-    (!Array.isArray(overview.interviewers) || overview.interviewers.length === 0)
-  ) {
-    overview.interviewers = [emptyPersonProfile(publisher, "采访者")];
-  }
-  if (
-    /^[\p{Script=Han}]{2,4}$/u.test(publisher) &&
-    Array.isArray(overview.interviewers) &&
-    overview.interviewers.length === 1
-  ) {
-    overview.interviewers[0].name = publisher;
   }
 }
 
@@ -1424,6 +1579,7 @@ function contentMapValidationIssues(overview) {
     return ["结果不是对象"];
   }
   const issues = [];
+  if (overview.contentType === "knowledge" && (!Array.isArray(overview.knowledgePath) || overview.knowledgePath.filter(step => step?.title && step?.explanation && Number.isFinite(Number(step.from))).length < 2)) issues.push("缺少有效知识路径");
   if (String(overview.oneLiner || "").trim().length < 12) {
     issues.push("缺少本期一句话总览");
   }
@@ -1468,6 +1624,13 @@ function normalizeContentMapResult(overview, transcript) {
     .map((segment) => Number(segment?.from))
     .filter((time) => Number.isFinite(time) && time >= 0)
     .sort((a, b) => a - b);
+  if (overview.contentType === "knowledge") {
+    overview.interviewers = []; overview.interviewees = []; overview.lifeTrajectories = [];
+    overview.knowledgePath = (Array.isArray(overview.knowledgePath) ? overview.knowledgePath : [])
+      .filter(step => step?.title && step?.explanation)
+      .map(step => ({ title: String(step.title), explanation: String(step.explanation), from: nearestTranscriptTime(step.from, existingTimes) }))
+      .filter(step => step.from >= 0).slice(0, 7);
+  }
   overview.chapters = (Array.isArray(overview.chapters) ? overview.chapters : [])
     .filter((chapter) => chapter?.title && chapter?.content)
     .sort((a, b) => Number(a.from) - Number(b.from))
@@ -1808,7 +1971,7 @@ async function generateFollowup(payload = {}) {
     : [])
     .map(cleanFollowupSearchTerm)
     .filter((name) => name.length >= 2);
-  if (!names.length) {
+  if (!names.length && overview.contentType !== "knowledge") {
     identifiedPeople = await identifyInterviewPeople(payload);
     overview = { ...overview, ...identifiedPeople };
     names = ContentUtils.normalizeGuestNames(
@@ -1817,13 +1980,16 @@ async function generateFollowup(payload = {}) {
   }
   const topics = collectFollowupTopics(overview);
   const title = String(payload.video?.title || "").slice(0, 48);
-  const subjects = names;
+  const knowledge = overview.contentType === "knowledge";
+  const subjects = knowledge ? topics.slice(0, 3) : names;
+  if (!subjects.length) throw createError("FOLLOWUP_TOPICS_MISSING", "未识别到核心主题，请先生成内容地图后重试。");
   const candidateGroups = (await Promise.all(subjects.map((guestName) =>
     collectFollowupCandidatesForGuest({
       guestName,
       topics,
       title,
       video: payload.video,
+      knowledge,
       profile: (Array.isArray(overview.interviewees)
         ? overview.interviewees
         : []).find((person) =>
@@ -1912,7 +2078,7 @@ async function generateFollowup(payload = {}) {
       required: ["intro", "topics", "items"]
     },
     instructions:
-      `你是播客研究编辑。候选资料已按被采访者标注 guestName。必须为${subjects.join("、")}每人分别挑选3至6条最能帮助用户继续理解该人物及本期主题的资料，而且每人至少包含1条 podcast 或 video 以及1条 article；不能只返回第一位嘉宾，不能把甲的资料归到乙名下。内容只分三类：podcast 是相关的视频播客、长访谈或对谈节目；video 是其他相关视频；article 是深度文章、人物资料或机构页面。优先选择本人或机构官方页面、政府与高校网站、公共知识库、权威媒体、知名出版物和主流视频平台，排除内容农场、采集站、标题党与信息来源不明的页面。绝对不要推荐本期原视频，也不要输出“原视频仅作占位”之类的项目。why 要具体说明资料与对应嘉宾及本期的连接。guestName 和 URL 必须逐字复制候选值，绝不能编造链接或改变归属。`,
+      `你是知识研究编辑。候选按${knowledge ? "核心主题" : "访谈人物"}以 guestName 字段分组。为${subjects.join("、")}分别挑选3至6条与本视频讨论主题直接相关的资料，包含视频或播客和知识分享、科普、研究类文章；不推荐只介绍人物生平但与主题无关的材料。knowledge 模式的 guestName 是主题名称，不能解释成人名。优先机构、高校、权威媒体、原作者的可靠内容，排除内容农场和标题党。why 说明资料补充了原视频的哪个知识点、方法或不同观点；URL 和 guestName 逐字复制候选，不编造链接，不推荐原视频。`,
     input: JSON.stringify({
       videoTitle: title,
       interviewees: subjects,
@@ -1982,27 +2148,28 @@ async function collectFollowupCandidatesForGuest({
   topics,
   title,
   video,
+  knowledge = false,
   profile = {}
 }) {
-  const biliQueries = deduplicateStrings([
+  const biliQueries = deduplicateStrings(knowledge ? [`${guestName} 科普`, `${guestName} 原理 教程`] : [
     `${guestName} 访谈`,
     `${guestName} 对话 播客`
   ]).map((query) => query.slice(0, 48));
-  const webQueries = deduplicateStrings([
-    `${guestName} 深度访谈`,
-    `${guestName} 人物专访`,
+  const webQueries = deduplicateStrings(knowledge ? [`${guestName} 原理 科普`, `${guestName} 研究 方法 解释`] : [
+    `${guestName} ${topics[0] || "观点"} 深度讨论`,
+    `${topics[0] || guestName} 知识分享`,
     topics[0] ? `${guestName} ${topics[0]}` : ""
   ]).filter(Boolean).map((query) => query.slice(0, 70));
   const [videoBatches, videoWebResults, webBatches, knowledgeResults] = await Promise.all([
     Promise.all(biliQueries.map((query) =>
       searchBilibiliVideos(query, 8).catch(() => [])
     )),
-    searchWeb(`${guestName} 访谈 视频`, 10, { domain: "bilibili.com" })
+    searchWeb(`${guestName} ${knowledge ? "知识讲解" : topics[0] || "对谈"} 视频`, 10, { domain: "bilibili.com" })
       .catch(() => []),
     Promise.all(webQueries.map((query) => searchWeb(query, 10).catch(() => []))),
-    searchWeb(`"${guestName}" 百度百科`, 8).catch(() => [])
+    Promise.resolve([])
   ]);
-  const knowledge = knowledgeResults
+  const knowledgePages = knowledgeResults
     .filter((item) => {
       try {
         const host = new URL(item.url).hostname.toLowerCase();
@@ -2012,23 +2179,13 @@ async function collectFollowupCandidatesForGuest({
       }
     })
     .map((item) => ({ ...item, media: "百度百科" }));
-  const profileSources = (Array.isArray(profile?.sourceLinks)
-    ? profile.sourceLinks
-    : []).map((source) => ({
-      title: String(source?.title || `${guestName}人物资料`),
-      url: String(source?.url || ""),
-      content: `${guestName} ${profile?.bio || ""} ${profile?.knownFor || ""}`.trim(),
-      media: "人物资料",
-      publishDate: ""
-    }));
   const candidates = [];
   const seen = new Set();
   for (const item of [
     ...videoBatches.flat(),
     ...videoWebResults,
     ...webBatches.flat().filter(isUsableResearchEvidence),
-    ...knowledge,
-    ...profileSources
+    ...knowledgePages,
   ]) {
     const relevanceScore = followupRelevanceScore(item, [guestName], topics, title);
     if (
@@ -2102,7 +2259,7 @@ function collectFollowupTopics(overview = {}) {
   const chapters = (Array.isArray(overview.chapters)
     ? overview.chapters.map((chapter) => chapter?.title)
     : []);
-  return deduplicateStrings([...lenses, ...chapters]
+  return deduplicateStrings([...(Array.isArray(overview.topics) ? overview.topics : []), ...lenses, ...chapters]
     .map(cleanFollowupSearchTerm)
     .filter((term) => term.length >= 2 && term.length <= 18))
     .slice(0, 5);
@@ -2377,21 +2534,24 @@ function normalizeExternalUrl(value) {
 async function generateRemix(payload = {}) {
   const segments = requireTranscriptSegments(payload.segments);
   const transcript = prepareTranscriptForAi(segments, 90000);
-  const allowedStyles = ["profile", "first_person", "insight_essay"];
+  const allowedStyles = ["knowledge_share", "science_summary", "profile", "first_person", "insight_essay"];
   const requestedStyle = String(payload.style || "profile");
-  const style = allowedStyles.includes(requestedStyle) ? requestedStyle : "profile";
+  let style = allowedStyles.includes(requestedStyle) ? requestedStyle : "knowledge_share";
   const length = String(payload.length || "medium");
   let people = payload.people || {};
   let interviewees = ContentUtils.normalizeGuestNames(people.interviewees);
   let identifiedPeople = null;
-  if (!interviewees.length) {
+  if (!interviewees.length && !["knowledge_share", "science_summary"].includes(style) && people.contentType !== "knowledge") {
     identifiedPeople = await identifyInterviewPeople(payload);
     people = {
+      contentType: identifiedPeople.contentType,
+      topics: identifiedPeople.topics,
       interviewers: identifiedPeople.interviewers.map((person) => person.name),
       interviewees: identifiedPeople.interviewees.map((person) => person.name)
     };
     interviewees = ContentUtils.normalizeGuestNames(people.interviewees);
   }
+  if (people.contentType === "knowledge" && ContentUtils.PERSON_SPECIFIC_REMIX_STYLES.has(style)) style = "knowledge_share";
   const interviewers = (Array.isArray(people.interviewers)
     ? people.interviewers
     : []).map((name) => String(name || "").trim()).filter(Boolean);
@@ -2417,6 +2577,8 @@ async function generateRemix(payload = {}) {
     : interviewees[0] || "主要被采访者";
   const allGuestsLabel = interviewees.join("、") || "主要被采访者";
   const styleInstructions = {
+    knowledge_share: knowledgeArticleInstructions("knowledge_share"),
+    science_summary: knowledgeArticleInstructions("science_summary"),
     profile:
       `你正在单独创作“人物特写”，中心人物是${primaryGuest}。文章回答“这个人如何在一连串选择与代价中成为今天的自己”。必须全程采用第三人称非虚构叙事，作者可以观察和分析，但不能冒充嘉宾说“我”。开篇从访谈中真实出现的一个场景、动作、语气、矛盾或决定切入，不写概括式导语；随后以2至4次关键选择或转折构成叙事弧线，把经历、性格张力、行动方式和代价交织起来，不能按年份罗列履历，也不能把观点逐条复述。每节必须既有可感知的具体经历，也有克制的第三人称解释；直接引语只能来自稿本。结尾回到人物尚未解决的问题、仍在坚持的价值或下一步处境。禁止使用自传口吻，禁止写成观点议论文。`,
     first_person:
@@ -2563,7 +2725,7 @@ function remixValidationIssues(result, style, length) {
 async function askPodcast(payload = {}) {
   const question = String(payload.question || "").trim();
   if (!question) {
-    throw createError("EMPTY_QUESTION", "请输入想向这期采访提出的问题。");
+    throw createError("EMPTY_QUESTION", "请输入想向这期视频提出的问题。");
   }
   const segments = requireTranscriptSegments(payload.segments);
   const transcript = prepareTranscriptForAi(segments, 45000);
@@ -2732,26 +2894,18 @@ async function askPageContext(payload = {}, sourceTab = null) {
   const tab = sourceTab?.id && SUPPORTED_VIDEO_URL.test(sourceTab.url || "")
     ? sourceTab
     : await getActiveBilibiliTab();
-  let { lastTranscript } = await chrome.storage.session.get("lastTranscript");
-  if (!lastTranscript?.video || lastTranscript.tabId !== tab.id) {
-    const pageInfo = parseVideoPage(tab.url);
-    const loaded = await fetchBilibiliTranscript(pageInfo, tab.title);
-    lastTranscript = {
-      tabId: tab.id,
-      video: loaded.video,
-      track: loaded.track,
-      segments: loaded.segments,
-      loadedAt: Date.now()
-    };
-    await chrome.storage.session.set({ lastTranscript });
-  }
+  const { lastTranscript } = await chrome.storage.session.get("lastTranscript");
+  const { bvid, pageNumber } = parseVideoPage(tab.url);
+  const transcript = lastTranscript?.tabId === tab.id && lastTranscript.video?.bvid === bvid && lastTranscript.video.page === pageNumber
+    ? lastTranscript
+    : await loadTranscriptForActiveTab(tab);
   const response = await askPodcast({
-    video: lastTranscript.video,
+    video: transcript.video,
     question,
     currentTime: Math.max(0, Number(payload.seconds) || 0),
-    segments: lastTranscript.segments
+    segments: transcript.segments
   });
-  const key = `timelineNotes:${getVideoCacheKey(lastTranscript.video)}`;
+  const key = `timelineNotes:${getVideoCacheKey(transcript.video)}`;
   const stored = await chrome.storage.local.get(key);
   const notes = Array.isArray(stored[key]) ? stored[key] : [];
   const note = {
@@ -3082,10 +3236,16 @@ async function sendAiProxyRequest({
   try {
     payload = await readAiProxyPayload(response, onStream);
   } catch (error) {
+    if (!response.ok) {
+      throw createError("AI_PROXY_API_ERROR", `AI 服务请求失败（HTTP ${response.status}）。`, { status: response.status });
+    }
+    if (error?.name === "TypeError" || error?.name === "AbortError" || error?.code === "AI_PROXY_NETWORK_ERROR") {
+      throw createError("AI_PROXY_NETWORK_ERROR", "接收 AI 内容时连接中断，请联网后重试。", { status: response.status });
+    }
     throw createError(
       "AI_PROXY_INVALID_RESPONSE",
       `DeepSeek API返回了无法解析的响应（HTTP ${response.status}）。`,
-      { cause: String(error?.message || error).slice(0, 160) }
+      { status: response.status, cause: String(error?.message || error).slice(0, 160) }
     );
   }
 
@@ -3104,15 +3264,14 @@ async function readAiProxyPayload(response, onStream) {
   if (!response.body) {
     throw new Error("流式响应没有可读取的内容。");
   }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
   let outputText = "";
   let responseId = "";
   let model = "";
   let invalidBlocks = 0;
+  let completed = false;
   const processBlock = (block) => {
     const event = StreamUtils.parseSseDataBlock(block);
+    if (event.done || event.finishReason) completed = true;
     if (event.invalid) invalidBlocks += 1;
     if (event.id) responseId = event.id;
     if (event.model) model = event.model;
@@ -3125,19 +3284,8 @@ async function readAiProxyPayload(response, onStream) {
       done: false
     });
   };
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-      const blocks = buffer.split(/\r?\n\r?\n/u);
-      buffer = blocks.pop() || "";
-      for (const block of blocks) processBlock(block);
-      if (done) break;
-    }
-    if (buffer.trim()) processBlock(buffer);
-  } finally {
-    reader.releaseLock();
-  }
+  for await (const block of StreamUtils.readSseBlocks(response.body)) processBlock(block);
+  if (!completed && outputText.trim()) throw createError("AI_PROXY_NETWORK_ERROR", "AI 流式连接提前结束，未收到完整结果。");
   if (!outputText.trim()) {
     throw new Error(
       invalidBlocks
@@ -3163,8 +3311,10 @@ function readAiSseText(rawText, onStream) {
   let responseId = "";
   let model = "";
   let invalidBlocks = 0;
+  let completed = false;
   for (const block of String(rawText || "").split(/\r?\n\r?\n/u)) {
     const event = StreamUtils.parseSseDataBlock(block);
+    if (event.done || event.finishReason) completed = true;
     if (event.invalid) invalidBlocks += 1;
     if (event.id) responseId = event.id;
     if (event.model) model = event.model;
@@ -3177,6 +3327,7 @@ function readAiSseText(rawText, onStream) {
       done: false
     });
   }
+  if (!completed && outputText.trim()) throw createError("AI_PROXY_NETWORK_ERROR", "AI 流式连接提前结束，未收到完整结果。");
   if (!outputText.trim()) {
     throw new Error(
       invalidBlocks
@@ -3320,6 +3471,70 @@ async function getPlaybackState() {
   return response;
 }
 
+async function prepareCollageFrame(seconds) {
+  if (!Number.isFinite(Number(seconds)) || Number(seconds) < 0) {
+    throw createError("INVALID_TIMESTAMP", "时间戳无效。");
+  }
+  const tab = await getActiveBilibiliTab();
+  const response = await sendMessageToVideoTab(tab.id, {
+    type: "PREPARE_COLLAGE_FRAME",
+    seconds: Number(seconds)
+  });
+  if (!response?.ok) {
+    throw createError(
+      response?.error?.code || "FRAME_PREPARE_FAILED",
+      response?.error?.message || "无法定位并播放当前视频。"
+    );
+  }
+  return response;
+}
+
+async function captureActiveVideoFrame(danmakuConfirmed = false) {
+  const tab = await getActiveBilibiliTab();
+  let context;
+  try {
+    context = await sendMessageToVideoTab(tab.id, { type: "PREPARE_VIDEO_CAPTURE", danmakuConfirmed });
+    if (!context?.ok) {
+      throw createError(
+        context?.error?.code || "VIDEO_CAPTURE_NOT_READY",
+        context?.error?.message || "播放器尚未准备好截图。"
+      );
+    }
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+      format: "jpeg",
+      quality: 92
+    });
+    if (!dataUrl) throw createError("CAPTURE_EMPTY", "浏览器没有返回截图。");
+    return { ok: true, dataUrl, context };
+  } finally {
+    await chrome.tabs.sendMessage(tab.id, { type: "RESTORE_VIDEO_CAPTURE" }).catch(() => {});
+  }
+}
+
+async function sendVideoClipCommand(type, payload = {}) {
+  let tab;
+  const requestedTabId = Number(payload.tabId);
+  if (Number.isInteger(requestedTabId) && requestedTabId > 0) {
+    tab = await chrome.tabs.get(requestedTabId).catch(() => null);
+  }
+  if (!tab || !SUPPORTED_VIDEO_URL.test(tab.url || "")) {
+    tab = await getActiveBilibiliTab();
+  }
+  const response = await sendMessageToVideoTab(tab.id, {
+    type,
+    recordingId: String(payload.recordingId || ""),
+    from: Number(payload.from),
+    to: Number(payload.to)
+  });
+  if (!response?.ok) {
+    throw createError(
+      response?.error?.code || "VIDEO_RECORDING_FAILED",
+      response?.error?.message || "无法控制当前视频录制。"
+    );
+  }
+  return response;
+}
+
 async function sendMessageToVideoTab(tabId, message) {
   try {
     return await chrome.tabs.sendMessage(tabId, message);
@@ -3422,6 +3637,7 @@ function parseVideoPage(urlString) {
 }
 
 async function fetchBilibiliTranscript(pageInfo, tabTitle = "") {
+  let video = null;
   const diagnostics = {
     requestContext: "extension-service-worker",
     completedStages: [],
@@ -3527,6 +3743,22 @@ async function fetchBilibiliTranscript(pageInfo, tabTitle = "") {
 
     diagnostics.completedStages.push("select-cid");
 
+    video = {
+      aid: videoData.aid,
+      bvid: pageInfo.bvid,
+      cid: selectedPage.cid,
+      page: selectedPage.page,
+      pageCount: pages.length,
+      part: selectedPage.part || "",
+      title: videoData.title || tabTitle,
+      description: videoData.desc || "",
+      publishedAt: videoData.pubdate || 0,
+      duration: selectedPage.duration || videoData.duration || 0,
+      cover: normalizeBilibiliMediaUrl(videoData.pic),
+      publisher: videoData.owner?.name || "",
+      publisherAvatar: normalizeBilibiliMediaUrl(videoData.owner?.face)
+    };
+
     const playerEndpoints = [
       "https://api.bilibili.com/x/player/wbi/v2",
       "https://api.bilibili.com/x/player/v2"
@@ -3606,12 +3838,15 @@ async function fetchBilibiliTranscript(pageInfo, tabTitle = "") {
       null;
 
     if (!track?.subtitle_url) {
+      const noSubtitleTracks = Array.isArray(playerData.subtitle?.subtitles) && !tracks.length;
       throw {
         code: "AI_SUBTITLE_NOT_FOUND",
-        message:
-          "尚未检测到中文 AI 字幕。请在播放器中选择“字幕 → 中文 AI”，确认字幕已经显示，再点击重新检测。",
+        message: noSubtitleTracks
+          ? "展开「AI 能力 → 阿里云百炼」即可生成字幕。"
+          : "尚未检测到中文 AI 字幕。请在播放器中选择“字幕 → 中文 AI”，确认字幕已经显示，再点击重新检测。",
         details: {
           stage: "select-subtitle-track",
+          ...(noSubtitleTracks ? { missingSubtitleVideo: video } : {}),
           loggedIn: Boolean(playerData.login_mid),
           needLoginSubtitle:
             playerData.need_login_subtitle === true,
@@ -3668,21 +3903,7 @@ async function fetchBilibiliTranscript(pageInfo, tabTitle = "") {
 
     return {
       ok: true,
-      video: {
-        aid: videoData.aid,
-        bvid: pageInfo.bvid,
-        cid: selectedPage.cid,
-        page: selectedPage.page,
-        pageCount: pages.length,
-        part: selectedPage.part || "",
-        title: videoData.title || tabTitle,
-        description: videoData.desc || "",
-        publishedAt: videoData.pubdate || 0,
-        duration: selectedPage.duration || videoData.duration || 0,
-        cover: normalizeBilibiliMediaUrl(videoData.pic),
-        publisher: videoData.owner?.name || "",
-        publisherAvatar: normalizeBilibiliMediaUrl(videoData.owner?.face)
-      },
+      video,
       track: {
         id: track.id,
         lan: track.lan,
@@ -3706,6 +3927,7 @@ async function fetchBilibiliTranscript(pageInfo, tabTitle = "") {
       error?.message || String(error),
       {
         ...(error?.details || {}),
+        ...(video?.page === pageInfo.pageNumber ? { videoForCache: video } : {}),
         completedStages: diagnostics.completedStages,
         playerEndpointAttempts:
           diagnostics.playerEndpointAttempts,

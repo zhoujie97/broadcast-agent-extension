@@ -3,25 +3,30 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>播客智能阅读助手</title>
+    <title>VideoMind</title>
     <link rel="stylesheet" href="sidepanel.css">
   </head>
   <body>
     <main class="app">
       <header class="header">
         <div>
-          <p class="app-kicker">PODCAST FIELD NOTES</p>
-          <h1>播客智能阅读助手</h1>
+          <p class="app-kicker">LONG VIDEO LEARNING</p>
+          <h1>VideoMind</h1>
           <p id="page-summary" class="secondary">正在检查当前页面…</p>
         </div>
-        <button id="reload-button" class="icon-button" type="button" aria-label="重新检测字幕">↻</button>
+        <div class="header-tools"><button type="button" data-open-media-history>历史素材</button><button id="reload-button" class="icon-button" type="button" aria-label="重新检测字幕">↻</button></div>
       </header>
 
       <section id="status" class="status" aria-live="polite">
         <div class="spinner" aria-hidden="true"></div>
-        <div>
-          <strong id="status-title">正在检测字幕</strong>
+        <span class="bailian-wait-mark" aria-hidden="true"></span>
+        <div class="status-content">
+          <strong id="status-title">正在检测字幕</strong><span class="bailian-wait-dots" aria-hidden="true"><i></i><i></i><i></i></span>
           <p id="status-message">正在读取当前视频的登录态和字幕轨。</p>
+          <div id="bailian-wait-actions" class="api-key-actions" hidden>
+            <span id="bailian-chunks-completed" hidden></span>
+            <button id="bailian-cancel-button" type="button">取消生成</button>
+          </div>
         </div>
       </section>
 
@@ -40,54 +45,98 @@
           <span id="ai-config-state" class="config-state">未配置</span>
         </summary>
         <div class="ai-settings-content">
-          <section class="deepseek-key-settings" aria-labelledby="deepseek-key-title">
-            <form id="deepseek-key-form">
-              <label class="field" for="deepseek-key-input">
-                <span id="deepseek-key-title">DeepSeek API Key</span>
-                <input id="deepseek-key-input" type="password" inputmode="text" autocomplete="off" spellcheck="false" placeholder="输入 sk- 开头的密钥" required>
-              </label>
-              <label class="deepseek-key-remember">
-                <input id="deepseek-key-remember" type="checkbox">
-                <span>在此设备记住</span>
-              </label>
-              <div class="deepseek-key-actions">
-                <button id="test-deepseek-key-button" type="button">验证</button>
-                <button id="save-deepseek-key-button" type="submit">保存</button>
-                <button id="clear-deepseek-key-button" class="danger-text-button" type="button" hidden>删除 Key</button>
+          <details id="deepseek-settings" class="api-provider api-provider-deepseek">
+            <summary>
+              <span class="api-provider-description"><strong>DeepSeek · 视频解读</strong><span id="deepseek-key-note">使用内容地图、AI 问答、写作等功能时填写。</span></span>
+              <span id="deepseek-provider-state" class="api-provider-state" hidden>已配置</span>
+            </summary>
+            <section class="api-key-settings" aria-labelledby="deepseek-key-title">
+              <form id="deepseek-key-form">
+                <label class="field" for="deepseek-key-input">
+                  <span id="deepseek-key-title">DeepSeek API Key</span>
+                  <input id="deepseek-key-input" type="password" inputmode="text" autocomplete="off" spellcheck="false" placeholder="输入 sk- 开头的密钥" aria-describedby="deepseek-key-note" required>
+                </label>
+                <label class="api-key-remember">
+                  <input id="deepseek-key-remember" type="checkbox">
+                  <span>在此设备记住</span>
+                </label>
+                <div class="api-key-actions">
+                  <button id="test-deepseek-key-button" type="button">验证</button>
+                  <button id="save-deepseek-key-button" class="save-api-key-button" type="submit">保存</button>
+                  <button id="clear-deepseek-key-button" class="danger-text-button" type="button" hidden>删除 Key</button>
+                </div>
+              </form>
+              <p class="ai-cost" data-ai-cost="deepseekKey"></p>
+              <p id="deepseek-key-status" class="secondary api-key-status" aria-live="polite"></p>
+              <p class="api-key-links"><a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noreferrer">获取 Key ↗</a><a href="https://platform.deepseek.com/top_up" target="_blank" rel="noreferrer">账户充值 ↗</a></p>
+            </section>
+          </details>
+          <details id="bailian-settings" class="api-provider api-provider-bailian">
+            <summary>
+              <span class="api-provider-description"><strong>阿里云百炼 · 补字幕</strong><span id="bailian-key-note">视频没有站内字幕，需要把语音转成字幕时填写。</span></span>
+              <span id="bailian-provider-state" class="api-provider-state" hidden>已配置</span>
+            </summary>
+            <section class="api-key-settings" aria-labelledby="bailian-key-title">
+              <form id="bailian-key-form">
+                <label class="field" for="bailian-key-input">
+                  <span id="bailian-key-title">百炼 API Key（华北 2 · 北京）</span>
+                  <input id="bailian-key-input" type="password" inputmode="text" autocomplete="off" spellcheck="false" placeholder="粘贴 sk- 开头的完整密钥" aria-describedby="bailian-key-note bailian-key-status">
+                </label>
+                <label class="api-key-remember">
+                  <input id="bailian-key-remember" type="checkbox">
+                  <span>在此设备记住</span>
+                </label>
+                <div class="api-key-actions">
+                  <button id="test-bailian-key-button" type="button">验证</button>
+                  <button id="save-bailian-key-button" class="save-api-key-button" type="submit">保存</button>
+                  <button id="clear-bailian-key-button" class="danger-text-button" type="button" hidden>删除 Key</button>
+                </div>
+              </form>
+              <p id="bailian-key-status" class="secondary api-key-status" aria-live="polite"></p>
+              <p class="api-key-links"><a href="https://bailian.console.aliyun.com/?apiKey=1" target="_blank" rel="noreferrer">获取 Key ↗</a><a href="https://usercenter2.aliyun.com/finance/fund-management/recharge" target="_blank" rel="noreferrer">账户充值 ↗</a></p>
+              <p class="secondary">生成时将当前视频的音轨发送给百炼。</p>
+              <div id="bailian-subtitle-actions" class="api-key-actions" hidden>
+                <button id="bailian-generate-button" class="bailian-generate-button" type="button">用百炼生成字幕</button>
               </div>
-            </form>
-            <p id="deepseek-key-status" class="secondary deepseek-key-status" aria-live="polite"></p>
-            <p class="deepseek-key-links"><a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noreferrer">获取 Key ↗</a><a href="https://platform.deepseek.com/top_up" target="_blank" rel="noreferrer">账户充值 ↗</a></p>
-            <p class="key-billing-note">使用与验证均由你的 DeepSeek 账户计费。</p>
-          </section>
+              <p id="bailian-cost" class="ai-cost"></p>
+            </section>
+          </details>
+          <p class="ai-cost-sources"><a href="https://api-docs.deepseek.com/zh-cn/quick_start/pricing/" target="_blank" rel="noreferrer">DeepSeek 定价 ↗</a> · <a href="https://help.aliyun.com/zh/model-studio/model-pricing" target="_blank" rel="noreferrer">百炼定价 ↗</a></p>
           <details class="ai-data-settings">
             <summary>隐私与数据</summary>
-          <div class="privacy-actions">
-            <button id="review-ai-consent-button" type="button">数据使用说明</button>
-            <button id="revoke-ai-consent-button" type="button" hidden>撤回 AI 授权</button>
-            <button id="clear-video-ai-data-button" type="button">清除本视频 AI 缓存</button>
-            <button id="clear-all-data-button" class="danger-text-button" type="button">清除全部本地数据</button>
-          </div>
-          <p id="ai-consent-state" class="secondary consent-state">首次生成时确认数据授权。</p>
+            <div class="privacy-actions">
+              <button id="review-ai-consent-button" type="button">数据使用说明</button>
+              <button id="revoke-ai-consent-button" type="button" hidden>撤回 AI 授权</button>
+              <button id="clear-video-ai-data-button" type="button">清除本视频 AI 缓存</button>
+              <button id="clear-all-data-button" class="danger-text-button" type="button">清除全部本地数据</button>
+            </div>
           </details>
           <p id="ai-status" class="ai-status" aria-live="polite"></p>
         </div>
       </details>
 
       <nav id="workspace-tabs" class="workspace-tabs" aria-label="内容工作区" hidden>
+        <div class="primary-navigation" aria-label="一级导航">
+          <button type="button" data-group="read" class="active">内容解读</button>
+          <button type="button" data-group="create" class="creation-navigation"><span aria-hidden="true">✦</span> 内容创作</button>
+          <button class="workspace-tab" type="button" data-panel="notes-panel">灵感笔记 <span id="note-count" class="tab-count">0</span></button>
+          <button class="workspace-tab" type="button" data-panel="followup-panel">延伸探索</button>
+        </div>
+        <div class="secondary-navigation" data-navigation="read" aria-label="内容解读二级导航">
         <button class="workspace-tab active" type="button" data-panel="transcript-panel">智能稿本</button>
         <button class="workspace-tab" type="button" data-panel="overview-panel">内容地图</button>
-        <button class="workspace-tab" type="button" data-panel="clips-panel">高光切片</button>
-        <button class="workspace-tab" type="button" data-panel="remix-panel">内容重构</button>
-        <button class="workspace-tab" type="button" data-panel="notes-panel">知识笔记 <span id="note-count" class="tab-count">0</span></button>
-        <button class="workspace-tab" type="button" data-panel="followup-panel">延伸探索</button>
+        </div>
+        <div class="secondary-navigation" data-navigation="create" aria-label="内容创作二级导航" hidden>
+        <button class="workspace-tab highlight-navigation" type="button" data-panel="clips-panel">✦ 高光切片</button>
+        <button class="workspace-tab" type="button" data-panel="remix-panel">文字重构</button>
+        </div>
       </nav>
 
       <section id="transcript-panel" class="workspace-panel">
         <div class="module-hero compact">
           <p class="module-eyebrow">SMART TRANSCRIPT</p>
           <h2>智能稿本</h2>
-          <p>按时间阅读完整访谈，点击时间戳跳转视频；选中文字即可结合前后文理解。</p>
+          <p>按时间阅读视频稿本，点击时间戳回看；选中文字可复制或结合上下文理解。</p>
         </div>
         <section id="toolbar" class="toolbar" hidden>
           <label class="search">
@@ -95,6 +144,7 @@
             <input id="search-input" type="search" placeholder="搜索智能稿本">
           </label>
           <button id="copy-button" type="button">复制全文</button>
+          <label class="transcript-follow-control"><input id="follow-playback" type="checkbox" checked>跟随视频时间</label>
         </section>
         <details id="transcript-correction" class="transcript-correction" hidden>
           <summary>修正稿本人名</summary>
@@ -124,16 +174,17 @@
         <div class="module-hero">
           <p class="module-eyebrow">CONTENT MAP</p>
           <h2>内容地图</h2>
-          <p>把线性采访重组为主题章节、人物生命轨迹与可独立思考的观点。</p>
+          <p>把长视频重组为主题章节、人物轨迹或知识路径，以及可独立理解的观点。</p>
           <button id="generate-overview-button" class="primary-action" type="button" disabled>生成内容地图</button>
+          <p class="ai-cost" data-ai-cost="overview"></p>
         </div>
-        <div id="overview-loading" class="module-loading" hidden><div class="spinner"></div><span>正在划分主题、重建人物轨迹并提炼思想碎片…</span></div>
+        <div id="overview-loading" class="module-loading" hidden><div class="spinner"></div><span>正在分析内容结构并整理知识脉络…</span></div>
         <div id="overview-output" class="overview-output" hidden>
           <section class="overview-summary-card">
             <p id="overview-one-liner" class="overview-one-liner"></p>
             <p id="overview-summary"></p>
           </section>
-          <section>
+          <section id="overview-people-details">
             <h3 class="section-title">采访人物</h3>
             <p class="fact-check-note">人物资料优先使用百度百科，并结合标题、字幕和搜索证据核实；来源不足或存在冲突的事实将省略。</p>
             <img id="overview-cover" class="overview-cover" alt="本期采访画面，来自 Bilibili 视频封面" hidden>
@@ -145,24 +196,31 @@
               <label for="overview-correction-input">发现内容有误？告诉 AI 需要核实的问题</label>
               <textarea id="overview-correction-input" rows="3" maxlength="1000" required></textarea>
               <button id="overview-correction-button" type="submit">核实并修正</button>
+              <p class="ai-cost" data-ai-cost="correction"></p>
+              <div id="correction-loading" class="module-loading" hidden></div>
               <p id="overview-correction-status" class="overview-correction-status" aria-live="polite" hidden></p>
             </form>
           </section>
-          <section>
+          <nav class="tertiary-navigation" aria-label="内容地图三级导航">
+            <button type="button" data-map-section="chapters" class="active">主题章节</button>
+            <button type="button" data-map-section="life">人物轨迹</button>
+            <button type="button" data-map-section="thoughts">思想碎片</button>
+          </nav>
+          <section data-map-content="chapters">
             <h3 class="section-title">主题章节</h3>
             <div id="overview-chapters" class="chapter-list"></div>
           </section>
-          <section>
+          <section data-map-content="life" hidden>
             <div class="section-heading">
               <div>
-                <h3 class="section-title">人物轨迹</h3>
-                <p class="section-description">按人物生命阶段重新排序，标记重要事件与转折点。</p>
+                <h3 id="path-heading" class="section-title">人物轨迹</h3>
+                <p id="path-description" class="section-description">按人物生命阶段重新排序，标记重要事件与转折点。</p>
               </div>
-              <span class="section-stamp">LIFE PATH</span>
+              <span id="path-stamp" class="section-stamp">LIFE PATH</span>
             </div>
             <div id="overview-life-paths" class="life-paths"></div>
           </section>
-          <section>
+          <section data-map-content="thoughts" hidden>
             <div class="section-heading">
               <div>
                 <h3 class="section-title">思想碎片</h3>
@@ -179,48 +237,52 @@
       <section id="clips-panel" class="workspace-panel" hidden>
         <div class="module-hero clips-hero">
           <p class="module-eyebrow">AI HIGHLIGHTS</p>
-          <h2>找到值得剪成短视频的片段</h2>
-          <p>先看片段重点，再查看标题、传播建议与配乐。</p>
-          <button id="generate-clips-button" class="primary-action" type="button" disabled>分析内容价值</button>
+          <h2>高光切片</h2>
+          <p>从长视频中提取值得回看与分享的精彩片段，将内容创作为一目了然的字幕拼图，或进一步制作成短视频切片。</p>
+          <button id="generate-clips-button" class="primary-action" type="button" disabled>生成知识切片</button>
+          <p class="ai-cost" data-ai-cost="clips"></p>
         </div>
-        <div id="clips-loading" class="module-loading" hidden><div class="spinner"></div><span>正在分析短视频传播价值…</span></div>
+        <div id="clips-loading" class="module-loading" hidden><div class="spinner"></div><span>正在提取值得分享的知识片段…</span></div>
         <div id="clips-output" class="clips-output" hidden>
           <div class="clips-toolbar">
-            <div><p id="clips-intro" class="clips-intro"></p><p class="clips-sort-note">默认按综合内容价值从高到低排序</p></div>
+            <div><p id="clips-intro" class="clips-intro"></p></div>
           </div>
           <div id="clip-filters" class="clip-filters" aria-label="按爆点类型筛选">
             <button class="clip-filter active" type="button" data-clip-filter="全部">全部</button>
-            <button class="clip-filter" type="button" data-clip-filter="情绪共鸣">情绪</button>
             <button class="clip-filter" type="button" data-clip-filter="认知突破">观点</button>
-            <button class="clip-filter" type="button" data-clip-filter="金句传播">金句</button>
             <button class="clip-filter" type="button" data-clip-filter="故事高潮">故事</button>
             <button class="clip-filter" type="button" data-clip-filter="争议观点">争议</button>
           </div>
           <div id="clips-items" class="clips-grid" aria-label="爆点候选片段"></div>
         </div>
         <p id="clips-error" class="module-error" hidden></p>
+        <button id="open-custom-clip-button" class="custom-clip-floating-button" type="button">＋ 自选片段（免费）</button>
       </section>
 
       <section id="remix-panel" class="workspace-panel" hidden>
         <div class="module-hero">
           <p class="module-eyebrow">CONTENT RECONSTRUCTION</p>
-          <h2>内容重构</h2>
-          <p>保留原意与事实边界，把口语采访转换为更适合阅读和分享的文本。</p>
+          <h2>文字重构</h2>
+          <p>把访谈、课程和科普视频转为适合阅读与分享的文章，保留原意与事实边界。</p>
         </div>
         <div class="remix-controls">
           <div class="field"><span>写作形式</span>
             <select id="remix-style">
+              <option value="knowledge_share">知识分享文章</option>
+              <option value="science_summary">科普总结文章</option>
               <option value="profile">人物特写</option>
               <option value="first_person">嘉宾第一人称自述</option>
               <option value="insight_essay">深度文章</option>
             </select>
           </div>
           <div id="remix-guest-field" class="field"><span>选择嘉宾对象</span>
-            <select id="remix-guest" aria-label="选择内容重构的嘉宾对象">
+            <select id="remix-guest" aria-label="选择文字重构的嘉宾对象">
               <option value="">请先识别嘉宾</option>
             </select>
             <button id="identify-remix-guests" class="identify-remix-guests" type="button">识别嘉宾</button>
+            <p class="ai-cost" data-ai-cost="guests"></p>
             <p id="remix-guests-status" class="secondary" aria-live="polite"></p>
+            <div id="people-loading" class="module-loading" hidden></div>
           </div>
           <div class="field"><span>篇幅</span>
             <select id="remix-length">
@@ -230,8 +292,9 @@
             </select>
           </div>
           <button id="generate-remix-button" class="primary-action" type="button" disabled>生成作品</button>
+          <p id="remix-cost" class="ai-cost"></p>
         </div>
-        <div id="remix-loading" class="module-loading" hidden><div class="spinner"></div><span>正在构思结构并重写采访…</span></div>
+        <div id="remix-loading" class="module-loading" hidden><div class="spinner"></div><span>正在构思结构并重写视频内容…</span></div>
         <article id="remix-output" class="remix-output" hidden>
           <div class="remix-output-header">
             <div><h2 id="remix-title"></h2><p id="remix-deck"></p></div>
@@ -246,15 +309,16 @@
       <section id="notes-panel" class="workspace-panel" hidden>
         <div class="module-hero compact">
           <p class="module-eyebrow">WATCH · THINK · ASK</p>
-          <h2>知识笔记</h2>
+          <h2>灵感笔记</h2>
           <p>记录观看时的想法；AI 问答也会自动成为可回看的笔记。</p>
         </div>
         <form id="question-form" class="question-form">
-          <label for="question-input">向这期采访提问</label>
-          <textarea id="question-input" rows="3" placeholder="例如：嘉宾为什么认为这个行业会发生变化？"></textarea>
+          <label for="question-input">向这期视频提问</label>
+          <textarea id="question-input" rows="3" placeholder="例如：这个观点在什么条件下成立？"></textarea>
           <button id="ask-button" class="primary-action" type="submit" disabled>提问并写入笔记</button>
+          <p class="ai-cost" data-ai-cost="question"></p>
         </form>
-        <div id="question-loading" class="module-loading" hidden><div class="spinner"></div><span>正在检索采访上下文并回答…</span></div>
+        <div id="question-loading" class="module-loading" hidden><div class="spinner"></div><span>正在检索视频上下文并回答…</span></div>
         <p id="question-error" class="module-error" hidden></p>
         <div class="notes-toolbar"><h3 class="section-title">全部记录</h3><button id="add-note-button" type="button">＋ 添加当前时间笔记</button></div>
         <div id="notes-empty" class="empty-state">还没有笔记。播放视频时随时点击“记笔记”。</div>
@@ -265,19 +329,49 @@
         <div class="module-hero">
           <p class="module-eyebrow">EXTENDED DISCOVERY</p>
           <h2>延伸探索</h2>
-          <p>从采访人物和核心话题出发，查找相关播客、视频、文章与背景资料。所有推荐都附原始链接。</p>
+          <p>围绕视频核心主题，查找相关视频、播客和知识文章。推荐附原始链接。</p>
           <button id="generate-followup-button" class="primary-action" type="button" disabled>生成延伸探索</button>
+          <p class="ai-cost" data-ai-cost="followup"></p>
         </div>
         <div id="followup-loading" class="module-loading" hidden><div class="spinner"></div><span>正在联网检索并核对相关内容…</span></div>
         <div id="followup-output" class="followup-output" hidden>
-          <p id="followup-intro" class="followup-intro"></p>
-          <div id="followup-topics" class="followup-topics"></div>
+          <nav class="secondary-navigation followup-navigation" aria-label="延伸探索二级导航">
+            <button type="button" data-followup-section="media" class="workspace-tab active" aria-pressed="true">相关视频播客</button>
+            <button type="button" data-followup-section="articles" class="workspace-tab" aria-pressed="false">相关文章资料</button>
+          </nav>
           <div id="followup-items" class="followup-list"></div>
         </div>
         <p id="followup-error" class="module-error" hidden></p>
       </section>
 
     </main>
+
+    <dialog id="custom-clip-dialog" class="custom-clip-dialog">
+      <div class="dialog-header">
+        <div><p class="dialog-kicker">CUSTOM RANGE</p><h2 id="custom-clip-heading">自选片段</h2></div>
+        <button id="close-custom-clip-button" class="icon-button dialog-close" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="custom-clip-builder" aria-labelledby="custom-clip-heading">
+        <p>不必等待 AI 推荐，直接设置视频的开始与结束时间，制作字幕拼图或录制视频切片。</p>
+        <div class="custom-clip-range">
+          <label for="custom-clip-start">开始时间
+            <input id="custom-clip-start" type="text" inputmode="numeric" placeholder="00:00:00" aria-describedby="custom-clip-hint">
+          </label>
+          <button id="set-custom-clip-start-button" type="button">使用当前时间</button>
+          <label for="custom-clip-end">结束时间
+            <input id="custom-clip-end" type="text" inputmode="numeric" placeholder="00:01:00" aria-describedby="custom-clip-hint">
+          </label>
+          <button id="set-custom-clip-end-button" type="button">使用当前时间</button>
+        </div>
+        <p id="custom-clip-hint" class="secondary">支持 HH:MM:SS、MM:SS 或直接输入秒数；视频录制开始后由你决定何时结束。</p>
+        <div class="custom-clip-actions">
+          <button id="create-custom-collage-button" class="primary-action" type="button" disabled>用此区间制作字幕拼图</button>
+          <button id="create-custom-video-button" type="button" disabled>录制此区间</button>
+        </div>
+        <p class="ai-cost" data-ai-cost="collage" data-cost-label="字幕超过 5 句时，AI 选句"></p>
+        <p id="custom-clip-status" class="module-error" aria-live="polite" hidden></p>
+      </div>
+    </dialog>
 
     <template id="segment-template">
       <article class="segment">
@@ -289,9 +383,12 @@
     <dialog id="insight-dialog" class="insight-dialog">
       <div class="dialog-header"><div><p id="insight-kicker" class="dialog-kicker"></p><h2>结合上下文理解</h2></div><button id="close-insight-button" class="icon-button dialog-close" type="button" aria-label="关闭">×</button></div>
       <blockquote id="insight-excerpt" class="insight-excerpt"></blockquote>
+      <p class="ai-cost" data-ai-cost="insight"></p>
       <div id="insight-loading" class="insight-loading" aria-live="polite"><div class="spinner"></div><span>正在结合前后文分析…</span></div>
       <div id="insight-content" class="insight-content" hidden>
         <p id="insight-explanation"></p>
+        <button id="save-insight-note" class="primary-action" type="button">添加到灵感笔记</button>
+        <p id="save-insight-status" class="secondary" aria-live="polite"></p>
       </div>
       <div id="insight-error" class="insight-error" hidden><p id="insight-error-message"></p><button id="retry-insight-button" type="button">重试</button></div>
     </dialog>
@@ -302,6 +399,153 @@
         <textarea id="note-input" rows="6" placeholder="写下此刻的想法、疑问或待办…" required></textarea>
         <div class="dialog-actions"><button id="cancel-note-button" type="button">取消</button><button class="primary-action" type="submit">保存笔记</button></div>
       </form>
+    </dialog>
+
+    <dialog id="capture-danmaku-dialog" class="capture-danmaku-dialog" aria-labelledby="capture-danmaku-title">
+      <h2 id="capture-danmaku-title">检查弹幕</h2><p></p>
+      <div class="dialog-actions"><button type="button" data-danmaku="cancel">取消</button><button type="button" data-danmaku="continue">继续录制</button><button type="button" class="primary-action" data-danmaku="close">关闭弹幕并录制</button></div>
+    </dialog>
+    <dialog id="collage-dialog" class="collage-dialog">
+      <div class="dialog-header">
+        <div>
+          <p class="dialog-kicker">SUBTITLE COLLAGE</p>
+          <h2 id="collage-title">制作字幕拼图</h2>
+        </div>
+        <button id="close-collage-button" class="icon-button dialog-close" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="collage-body">
+        <section class="collage-selection" aria-labelledby="collage-selection-heading">
+          <div class="collage-section-heading">
+            <div><h3 id="collage-selection-heading">1. 选择字幕</h3><p id="collage-range" class="secondary"></p></div>
+            <div class="collage-subtitle-tools">
+              <button id="select-all-collage-subtitles-button" type="button">全选（最多 10 句）</button>
+              <span id="collage-selection-count" class="collage-count">0/10</span>
+            </div>
+          </div>
+          <div class="collage-selection-guide"><p id="collage-ai-selection-status" class="collage-help" aria-live="polite"></p><button id="retry-collage-ai-selection" type="button" hidden>重新选择</button></div>
+          <p id="collage-ai-cost" class="ai-cost" data-ai-cost="collage" data-cost-label="AI 选句"></p>
+          <div id="collage-subtitle-list" class="collage-subtitle-list"></div>
+          <button id="prepare-collage-button" class="primary-action" type="button">使用所选字幕</button>
+        </section>
+
+        <section id="collage-workspace" class="collage-workspace" hidden>
+          <div class="collage-capture-panel">
+            <div class="collage-section-heading"><h3>2. 逐句确认画面</h3><span id="collage-capture-count" class="collage-count">0/0</span></div>
+            <p class="collage-help">每句最多 2 张，支持截图、上传或粘贴。</p>
+            <p id="collage-status" class="collage-status" aria-live="polite"></p>
+            <div id="collage-capture-list" class="collage-capture-list"></div>
+          </div>
+
+          <div class="collage-preview-panel">
+            <div class="collage-preview-stage">
+            <div class="collage-section-heading"><h3>3. 调整并导出</h3><span>3:4 · PNG</span></div>
+            <div class="preview-zoom-control"><label for="collage-preview-zoom">预览缩放</label><input id="collage-preview-zoom" type="range" min="5" max="200" step="1" value="100"><output id="collage-preview-zoom-value">100%</output><button id="collage-preview-fit" type="button">适应窗口</button></div>
+            <div id="collage-preview-viewport" tabindex="0" aria-label="拼图预览，可拖拽或使用方向键滚动">
+            <canvas id="collage-canvas" width="1080" height="1440" tabindex="0" aria-label="字幕拼图预览"></canvas>
+            </div>
+            </div>
+            <div class="collage-controls-scroll">
+            <div class="collage-adjustments">
+              <div class="collage-adjustment-heading"><strong id="collage-selected-label">请选择一张图片</strong><div class="collage-selection-actions">
+                <button id="select-all-collage-strips-button" type="button">选择全部字幕图</button>
+              </div></div>
+              <label>图片缩放 <output id="collage-scale-output">100%</output><input id="collage-scale" type="range" min="25" max="180" step="1" value="100"></label>
+              <label>上下位置 <output id="collage-offset-output">底部</output><input id="collage-offset" type="range" min="0" max="100" step="1" value="100"></label>
+              <label>封面高度 <output id="collage-cover-height-output">640</output><input id="collage-cover-height" type="range" min="420" max="920" step="10" value="640"></label>
+              <div class="creation-tool-buttons">
+                <button type="button" data-toggle-controls="subtitle-overlay-controls" aria-controls="subtitle-overlay-controls" aria-expanded="false">添加字幕</button>
+                <button type="button" data-toggle-controls="collage-watermark-controls" aria-controls="collage-watermark-controls" aria-expanded="false">可选水印</button>
+              </div>
+              <fieldset id="subtitle-overlay-controls" hidden>
+                <legend>添加字幕 · 当前图片</legend>
+                <label><input id="subtitle-overlay-enabled" type="checkbox"> 添加字幕到这张图片</label>
+                <textarea id="subtitle-overlay-text" rows="1" maxlength="240" aria-label="当前图片字幕文字"></textarea>
+                <label><span>字体预设</span> <select id="subtitle-overlay-style"><option value="classic">经典白字描边</option><option value="serif">文艺宋体</option><option value="yellow">醒目黄字</option><option value="card">黑底白字</option></select></label>
+                <label>字号 <input id="subtitle-overlay-size" type="range" min="20" max="64" value="36"></label>
+                <label>左右位置 <output id="subtitle-overlay-x-hint" for="subtitle-overlay-x" aria-live="polite">居中 · 50%</output><input id="subtitle-overlay-x" type="range" min="15" max="85" value="50" list="subtitle-center-tick"><button id="subtitle-overlay-center" type="button">居中</button></label>
+                <datalist id="subtitle-center-tick"><option value="50" label="居中"></option></datalist>
+                <label>上下位置 <input id="subtitle-overlay-y" type="range" min="10" max="95" value="80"></label>
+                <button id="subtitle-overlay-apply-all" type="button">将样式应用到所有图片</button>
+                <button id="subtitle-overlay-enable-all" type="button" aria-pressed="false">全部图片添加字幕</button>
+              </fieldset>
+              <div id="collage-watermark-controls" hidden></div>
+            </div>
+            <div class="dialog-actions collage-export-actions">
+              <button id="download-collage-button" class="primary-action" type="button" disabled>下载 PNG</button>
+              <button type="button" data-save-media="collage">保存到历史</button>
+              <details class="collage-more"><summary>更多</summary><div>
+                <button id="back-to-collage-selection-button" type="button">重选字幕</button>
+                <button id="clear-collage-images-button" type="button">清空图片</button>
+                <button id="reset-collage-image-button" type="button">恢复默认大小位置</button>
+              </div></details>
+            </div>
+            <p id="collage-history-status" class="secondary" aria-live="polite"></p>
+            <div id="collage-publish-copy" class="publish-copy"></div>
+            <div class="publish-actions"><button type="button" data-publish-kind="collage" data-publish-platform="xiaohongshu">上传到小红书</button><button type="button" data-publish-kind="collage" data-publish-platform="douyin">上传到抖音</button></div>
+            <p id="collage-publish-status" class="secondary" aria-live="polite"></p>
+            </div>
+          </div>
+        </section>
+      </div>
+    </dialog>
+
+    <dialog id="video-clip-dialog" class="video-clip-dialog">
+      <div class="dialog-header">
+        <div>
+          <p class="dialog-kicker">VIDEO CLIP</p>
+          <h2 id="video-clip-title">制作视频切片</h2>
+        </div>
+        <button id="close-video-clip-button" class="icon-button dialog-close" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="video-clip-body">
+        <section id="video-clip-setup" class="video-clip-setup">
+          <div class="video-clip-summary">
+            <strong id="video-clip-name"></strong>
+            <span id="video-clip-range"></span>
+          </div>
+          <ol class="video-clip-steps">
+            <li>请先退出全屏，并在播放器中选择清晰度；普通和剧场模式可录制。</li>
+            <li>浏览器询问共享内容时，请选择“当前标签页”，并保持“分享标签页音频”开启。</li>
+            <li>插件只截取播放器画面，普通模式下不会录入播放器外的网页内容。</li>
+            <li>点击开始后将自动定位到片段起点并持续录制，不受推荐区间时长限制；点击播放器外的“结束录制”按钮完成。</li>
+          </ol>
+          <p class="video-clip-storage-note">录像仅暂存在本页内存中；关闭、删除或重新录制后即释放。下载后的文件需要在系统下载目录中删除。</p>
+          <p id="video-clip-playback-warning" class="video-clip-warning" hidden></p>
+          <p id="video-clip-status" class="video-clip-status" aria-live="polite"></p>
+          <div class="dialog-actions video-clip-actions">
+            <button id="start-video-clip-button" class="primary-action" type="button">开始录制</button>
+          </div>
+        </section>
+        <section id="video-clip-result" class="video-clip-result" hidden>
+          <div class="video-watermark-preview"><video id="video-clip-preview" controls playsinline></video><canvas id="video-watermark-preview-canvas" hidden aria-label="水印预览"></canvas></div>
+          <button type="button" data-toggle-controls="video-watermark-controls" aria-controls="video-watermark-controls" aria-expanded="false">添加水印</button>
+          <div id="video-watermark-controls" hidden></div>
+          <div id="video-watermark-actions" hidden><button id="apply-video-watermark" type="button">应用水印</button><button id="cancel-video-watermark" type="button" hidden>取消处理</button><p id="video-watermark-status" class="secondary" aria-live="polite"></p></div>
+          <p id="video-clip-result-meta" class="video-clip-result-meta"></p>
+          <div class="dialog-actions video-clip-actions">
+            <button id="delete-video-clip-button" type="button">删除录像</button>
+            <button id="rerecord-video-clip-button" type="button">重新录制</button>
+            <button id="download-video-clip-button" class="primary-action" type="button">下载视频</button>
+            <button type="button" data-save-media="video">保存到历史视频</button>
+            <button type="button" data-open-media-history="video">历史视频</button>
+          </div>
+          <p id="video-history-status" class="secondary" aria-live="polite"></p>
+          <div id="video-publish-copy" class="publish-copy"></div>
+          <div class="publish-actions"><button type="button" data-publish-kind="video" data-publish-platform="xiaohongshu">上传到小红书</button><button type="button" data-publish-kind="video" data-publish-platform="douyin">上传到抖音</button></div>
+          <p id="video-publish-status" class="secondary" aria-live="polite"></p>
+        </section>
+      </div>
+    </dialog>
+
+    <dialog id="media-history-dialog" class="media-history-dialog">
+      <div class="dialog-header"><h2>历史图片与视频</h2><button id="close-media-history" type="button" aria-label="关闭历史记录">×</button></div>
+      <div class="media-history-body">
+        <div class="creation-tool-buttons"><button type="button" data-history-kind="image" aria-pressed="true">历史图片</button><button type="button" data-history-kind="video" aria-pressed="false">历史视频</button></div>
+        <p>仅手动保存的成品会留在本机浏览器。可预览、下载或删除；卸载插件、清除全部本地数据也会删除历史。</p>
+        <p id="media-history-status" aria-live="polite"></p>
+        <div id="media-history-preview"></div>
+        <div id="media-history-list"></div>
+      </div>
     </dialog>
 
     <dialog id="key-required-dialog" class="consent-dialog key-required-dialog">
@@ -328,8 +572,8 @@
         <button id="close-ai-consent-button" class="icon-button dialog-close" type="button" aria-label="关闭">×</button>
       </div>
       <div class="consent-copy">
-        <p>为了生成内容地图、高光切片、内容重构、问答、纠错和延伸探索，插件会把当前视频标题、相关字幕片段以及你的问题或纠错反馈通过 HTTPS 直接发送到 DeepSeek。不会发送你的 Bilibili 密码、Cookie 或浏览历史。</p>
-        <p>AI 结果和知识笔记默认保存在本机浏览器中。AI 功能必须填写自己的 DeepSeek API Key，费用由你的 DeepSeek 账户承担。Key 只由浏览器保存，调用时通过 HTTPS 直接发送给 DeepSeek，不经过开发者服务器。测试 Key 也会产生少量调用费用。你可以随时删除 Key、撤回授权或清除数据；撤回后，已有的非 AI 字幕阅读和视频跳转仍可使用。</p>
+        <p>为了生成内容地图、高光切片、文字重构、问答、纠错和延伸探索，插件会把当前视频标题、相关字幕片段以及你的问题或纠错反馈通过 HTTPS 直接发送到 DeepSeek。不会发送你的 Bilibili 密码、Cookie 或浏览历史。</p>
+        <p>AI 结果和灵感笔记默认保存在本机浏览器中。AI 功能必须填写自己的 DeepSeek API Key，费用由你的 DeepSeek 账户承担。Key 只由浏览器保存，调用时通过 HTTPS 直接发送给 DeepSeek，不经过开发者服务器。测试 Key 也会产生少量调用费用。你可以随时删除 Key、撤回授权或清除数据；撤回后，已有的非 AI 字幕阅读和视频跳转仍可使用。</p>
         <p><a href="privacy.html" target="_blank" rel="noreferrer">查看完整隐私说明</a></p>
       </div>
       <div class="dialog-actions">
@@ -338,9 +582,21 @@
       </div>
     </dialog>
 
+    <div id="transcript-selection-menu" class="selection-menu" hidden><button id="copy-selected-text" type="button">复制</button><button id="understand-selected-text" type="button">上下文理解</button><span class="ai-cost" data-ai-cost="insight"></span><span id="selection-action-status" aria-live="polite"></span></div>
+    <script src="workflow-utils.js"></script>
+    <script src="publish-store.js"></script>
+    <script src="media-history-store.js"></script>
     <script src="transcript-utils.js"></script>
     <script src="content-utils.js"></script>
+    <script src="collage-utils.js"></script>
     <script src="select-controls.js"></script>
+    <script src="stream-utils.js"></script>
+    <script src="bailian-subtitle-utils.js"></script>
+    <script src="bailian-subtitles.js"></script>
+    <script src="ai-costs.js"></script>
     <script src="sidepanel.js"></script>
+    <script src="creation-workflow.js"></script>
+    <script src="media-library.js"></script>
+    <script src="video-watermark.js"></script>
   </body>
 </html>

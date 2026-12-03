@@ -2,13 +2,15 @@
   "manifest_version": 3,
   "minimum_chrome_version": "114",
   "name": "__MSG_extensionName__",
-  "version": "1.0.25",
+  "version": "1.0.37",
   "description": "__MSG_extensionDescription__",
   "default_locale": "zh_CN",
   "permissions": [
     "activeTab",
     "clipboardWrite",
     "scripting",
+    "alarms",
+    "declarativeNetRequestWithHostAccess",
     "storage"
   ],
   "host_permissions": [
@@ -16,6 +18,13 @@
     "https://api.bilibili.com/*",
     "https://*.hdslb.com/*",
     "https://api.deepseek.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*.bilivideo.com/*",
+    "https://*.bilivideo.cn/*",
+    "https://dashscope.aliyuncs.com/*",
+    "https://creator.xiaohongshu.com/*",
+    "https://creator.douyin.com/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -49,6 +58,7 @@
         "https://www.bilibili.com/video/*"
       ],
       "js": [
+        "ai-costs.js",
         "content.js"
       ],
       "run_at": "document_idle"

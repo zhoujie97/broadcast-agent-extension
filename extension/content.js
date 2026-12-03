@@ -13,12 +13,29 @@ for (const stalePanel of document.querySelectorAll("#podcast-reader-floating-pan
 
 let observedVideo = null;
 let lastReportedTick = -1;
+let lastReportedSeconds = -1;
 let noteOverlay = null;
+let noteOverlayContainer = null;
+let noteOverlayResizeObserver = null;
 let noteOverlayPosition = null;
 let floatingPanel = null;
 let floatingPanelSaveTimer = null;
+let panelVisibilityBeforeCapture = "";
+let panelOpacityBeforeCapture = "";
+let panelPointerEventsBeforeCapture = "";
+let noteOverlayVisibilityBeforeCapture = "";
+let activeVideoClipRecording = null;
+let videoClipRecordingControl = null;
 
 const handleRuntimeMessage = (message, sender, sendResponse) => {
+  if (message?.type === "GET_DANMAKU_STATE") {
+    sendResponse({ ok: true, state: detectDanmakuState() });
+    return false;
+  }
+  if (message?.type === "CLOSE_DANMAKU") {
+    closeVideoDanmaku().then(sendResponse).catch(error => sendResponse(toFailure(error)));
+    return true;
+  }
   if (message?.type === "SEEK_VIDEO") {
     seekVideo(message.seconds)
       .then(sendResponse)
@@ -33,9 +50,53 @@ const handleRuntimeMessage = (message, sender, sendResponse) => {
           ok: true,
           seconds: Number(video.currentTime) || 0,
           duration: Number.isFinite(video.duration) ? video.duration : null,
-          paused: video.paused
+          paused: video.paused,
+          muted: video.muted,
+          volume: Number(video.volume),
+          fullscreen: isVideoFullscreen(video)
         }
       : toFailure(createError("VIDEO_NOT_FOUND", "没有找到视频播放器。")));
+    return false;
+  }
+
+  if (message?.type === "PREPARE_COLLAGE_FRAME") {
+    prepareCollageFrame(message.seconds)
+      .then(sendResponse)
+      .catch((error) => sendResponse(toFailure(error)));
+    return true;
+  }
+
+  if (message?.type === "PREPARE_VIDEO_CAPTURE") {
+    const danmaku = detectDanmakuState();
+    prepareVideoCapture()
+      .then(result => sendResponse({ ...result, danmakuWarning: danmaku === "on" ? "已截图。弹幕开启中，可能出现在图片里。" : danmaku === "unknown" ? "已截图，请检查是否包含弹幕。" : "" }))
+      .catch((error) => sendResponse(toFailure(error)));
+    return true;
+  }
+
+  if (message?.type === "RESTORE_VIDEO_CAPTURE") {
+    restorePanelAfterCapture();
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (message?.type === "PREPARE_VIDEO_CLIP_RECORDING") {
+    prepareVideoClipRecording(message)
+      .then(sendResponse)
+      .catch((error) => sendResponse(toFailure(error)));
+    return true;
+  }
+
+  if (message?.type === "START_VIDEO_CLIP_PLAYBACK") {
+    startVideoClipPlayback(message)
+      .then(sendResponse)
+      .catch((error) => sendResponse(toFailure(error)));
+    return true;
+  }
+
+  if (message?.type === "CANCEL_VIDEO_CLIP_RECORDING") {
+    cancelVideoClipRecording(message.recordingId);
+    sendResponse({ ok: true });
     return false;
   }
 
@@ -47,8 +108,8 @@ const handleRuntimeMessage = (message, sender, sendResponse) => {
   }
 
   if (message?.type === "AI_STREAM_PROGRESS" && message.feature === "podcast_answer") {
-    const submitButton = noteOverlay?.querySelector('[data-action="submit"]');
-    const status = noteOverlay?.querySelector(".podcast-help-editor small");
+    const submitButton = noteOverlay?.shadowRoot?.querySelector('[data-action="submit"]');
+    const status = noteOverlay?.shadowRoot?.querySelector(".podcast-help-editor small");
     if (submitButton?.disabled && status) {
       status.textContent = message.done
         ? "DeepSeek 已生成完成，正在整理回答…"
@@ -63,6 +124,40 @@ const handleRuntimeMessage = (message, sender, sendResponse) => {
 };
 chrome.runtime.onMessage.addListener(handleRuntimeMessage);
 
+function detectDanmakuState() {
+  const { button, toggle } = findDanmakuControl();
+  if (toggle) return toggle.checked ? "on" : "off";
+  if (!button) return "unknown";
+  const checked = button.getAttribute("aria-checked") ?? button.getAttribute("aria-pressed");
+  if (checked === "true" || checked === "false") return checked === "true" ? "on" : "off";
+  if (button.classList.contains("bpx-state-open")) return "on";
+  if (button.classList.contains("bpx-state-close")) return "off";
+  const label = [button.getAttribute("aria-label"), button.getAttribute("title"), button.getAttribute("data-text"), button.textContent].join(" ");
+  const offersClose = /关闭弹幕/u.test(label), offersOpen = /开启弹幕|打开弹幕/u.test(label);
+  if (offersClose !== offersOpen) return offersClose ? "on" : "off";
+  return "unknown";
+}
+
+function findDanmakuControl() {
+  const root = findPlayerContainer(observedVideo || findVideo()) || document;
+  const button = root.querySelector('.bpx-player-dm-switch, .bilibili-player-video-danmaku-switch');
+  return { button, toggle: button?.querySelector('input[type="checkbox"]') || null };
+}
+
+async function closeVideoDanmaku() {
+  if (detectDanmakuState() === "off") return { ok: true, state: "off" };
+  const { button, toggle } = findDanmakuControl();
+  if (!button || detectDanmakuState() === "unknown") return { ok: false, error: { message: "无法确认弹幕开关，请在播放器中手动关闭，或选择继续。" } };
+  // A comma-separated query returns the wrapper first in DOM order, even if
+  // the checkbox selector comes first. Explicitly click the native control.
+  (toggle || button).click();
+  for (let attempt = 0; attempt < 15; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    if (detectDanmakuState() === "off") return { ok: true, state: "off" };
+  }
+  return { ok: false, error: { message: "未能自动关闭弹幕，请手动关闭后重试，或选择继续。" } };
+}
+
 async function toggleFloatingPanel() {
   if (!floatingPanel?.isConnected) {
     await createFloatingPanel();
@@ -72,6 +167,13 @@ async function toggleFloatingPanel() {
   }
   const nextVisible = floatingPanel.hidden;
   floatingPanel.hidden = !nextVisible;
+  if (nextVisible) {
+    const panelWindow = floatingPanel.shadowRoot.querySelector(".window");
+    panelWindow.classList.remove("minimized", "idle");
+    setPanelMinimizeLabel(panelWindow.querySelector(".minimize"), false);
+    showFloatingPanelDocked(floatingPanel, Number(floatingPanel.dataset.expandedWidth) || 640);
+  }
+  updateNoteOverlayLayout();
   await persistFloatingPanelState({ open: nextVisible });
   return { ok: true, visible: nextVisible };
 }
@@ -79,38 +181,10 @@ async function toggleFloatingPanel() {
 async function createFloatingPanel() {
   const stored = await chrome.storage.local.get("floatingPanelState");
   const state = stored.floatingPanelState || {};
-  const hasSavedPosition = state.layoutVersion === 4;
-  const viewportWidth = Math.max(320, window.innerWidth);
-  const viewportHeight = Math.max(1, window.innerHeight);
-  const maxPanelWidth = Math.max(296, viewportWidth - 24);
-  const minPanelWidth = Math.min(480, maxPanelWidth);
-  const width = clamp(Number(state.width) || 640, minPanelWidth, maxPanelWidth);
-  const savedTop = Number(state.top);
-  const top = hasSavedPosition && Number.isFinite(savedTop)
-    ? clamp(savedTop, 0, Math.max(0, viewportHeight - 120))
-    : 0;
-  const availableHeight = Math.max(1, viewportHeight - top);
-  const minPanelHeight = Math.min(420, availableHeight);
-  const height = clamp(
-    hasSavedPosition && Number(state.height) > 0
-      ? Number(state.height)
-      : availableHeight,
-    minPanelHeight,
-    availableHeight
-  );
   const host = document.createElement("div");
   host.id = "podcast-reader-floating-panel";
-  host.style.cssText = [
-    "position:fixed",
-    `top:${top}px`,
-    hasSavedPosition && Number.isFinite(Number(state.left))
-      ? `left:${clamp(Number(state.left), 0, Math.max(0, viewportWidth - width))}px`
-      : "right:0",
-    `width:${width}px`,
-    `height:${height}px`,
-    "z-index:2147483647",
-    "pointer-events:auto"
-  ].join(";");
+  host.style.cssText = "position:fixed;z-index:2147483647;pointer-events:auto";
+  showFloatingPanelDocked(host, Number(state.width) || 640);
   host.hidden = false;
   if (state.minimizedLeft != null && Number.isFinite(Number(state.minimizedLeft))) {
     host.dataset.minimizedLeft = String(state.minimizedLeft);
@@ -122,6 +196,7 @@ async function createFloatingPanel() {
   shadow.innerHTML = `
     <style>
       :host{all:initial;color-scheme:light}
+      :host([hidden]){display:none!important}
       *{box-sizing:border-box}
       .window{position:relative;width:100%;height:100%;overflow:hidden;border:1px solid #23366f66;border-radius:8px;background:#f7f3df;box-shadow:0 18px 55px #0f183d40}
       .titlebar{height:46px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 10px 0 14px;color:#f7f3df;background:#23366f;cursor:move;user-select:none;touch-action:none}
@@ -144,9 +219,9 @@ async function createFloatingPanel() {
       .window.minimized .minimize{width:32px;height:32px;border:0;border-radius:50%;font:800 11px/1 "PingFang SC","Microsoft YaHei",sans-serif;cursor:grab;touch-action:none}
       .window.minimized .minimize:active{cursor:grabbing}
     </style>
-    <section class="window" aria-label="播客智能阅读助手">
+    <section class="window" aria-label="VideoMind">
       <header class="titlebar">
-        <div class="identity"><i></i><span>播客智能阅读助手</span></div>
+        <div class="identity"><i></i><span>VideoMind</span></div>
         <div class="actions">
           <button class="minimize" type="button" title="最小化" aria-label="最小化">–</button>
           <button class="close" type="button" title="关闭" aria-label="关闭">×</button>
@@ -154,14 +229,41 @@ async function createFloatingPanel() {
       </header>
       <div class="resize-width-handle" title="拖动调整宽度"></div>
       <div class="resize-height-handle" title="拖动调整高度"></div>
-      <iframe src="${chrome.runtime.getURL("sidepanel.html")}" title="播客智能阅读助手内容面板"></iframe>
+      <iframe src="${chrome.runtime.getURL("sidepanel.html")}" title="VideoMind 内容面板" allow="display-capture"></iframe>
     </section>`;
-  document.documentElement.append(host);
+  (document.fullscreenElement || document.documentElement).append(host);
   floatingPanel = host;
   bindFloatingPanelInteractions(host, shadow);
+  updateNoteOverlayLayout();
+}
+
+function showFloatingPanelDocked(host, width) {
+  const maxWidth = Math.max(1, window.innerWidth - 24);
+  host.dataset.dockedRight = "true";
+  host.dataset.fullHeight = "true";
+  host.style.left = "auto";
+  host.style.right = "0px";
+  host.style.top = "0px";
+  host.style.width = `${clamp(width, Math.min(480, maxWidth), maxWidth)}px`;
+  host.style.height = `${window.innerHeight}px`;
+  host.dataset.expandedWidth = String(width);
+}
+
+function setPanelMinimizeLabel(button, minimized) {
+  const label = minimized ? "展开播客助手" : "最小化";
+  button.textContent = minimized ? "播" : "–";
+  button.title = label;
+  button.setAttribute("aria-label", label);
 }
 
 function bindFloatingPanelInteractions(host, shadow) {
+  // The iframe contains its own scrolling. Wheel events on the window chrome
+  // must not scroll the video website behind it; preserve browser zoom gestures.
+  host.addEventListener("wheel", event => {
+    if (event.ctrlKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, { passive: false });
   const panelWindow = shadow.querySelector(".window");
   const titlebar = shadow.querySelector(".titlebar");
   const minimizeButton = shadow.querySelector(".minimize");
@@ -188,6 +290,7 @@ function bindFloatingPanelInteractions(host, shadow) {
 
   closeButton.addEventListener("click", async () => {
     host.hidden = true;
+    updateNoteOverlayLayout();
     await persistFloatingPanelState({ open: false });
   });
   minimizeButton.addEventListener("pointerdown", (event) => {
@@ -255,9 +358,6 @@ function bindFloatingPanelInteractions(host, shadow) {
         host.style.right = "12px";
         host.style.top = `${Math.max(12, Math.round((window.innerHeight - 34) / 2))}px`;
       }
-      minimizeButton.textContent = "播";
-      minimizeButton.title = "展开播客助手";
-      minimizeButton.setAttribute("aria-label", "展开播客助手");
       scheduleFloatingControlIdle();
     } else {
       window.clearTimeout(floatingIdleTimer);
@@ -273,12 +373,11 @@ function bindFloatingPanelInteractions(host, shadow) {
       host.style.height = `${height}px`;
       host.style.right = "auto";
       host.style.left = `${Number(host.dataset.expandedLeft) || 20}px`;
-      host.style.top = `${Number(host.dataset.expandedTop) || 64}px`;
-      minimizeButton.textContent = "–";
-      minimizeButton.title = "最小化";
-      minimizeButton.setAttribute("aria-label", "最小化");
+      host.style.top = `${Number(host.dataset.expandedTop) || 0}px`;
       keepFloatingPanelInViewport();
     }
+    setPanelMinimizeLabel(minimizeButton, minimized);
+    updateNoteOverlayLayout();
     scheduleFloatingPanelStateSave();
   });
 
@@ -292,6 +391,9 @@ function bindFloatingPanelInteractions(host, shadow) {
     const startLeft = rect.left;
     const startTop = rect.top;
     const move = (moveEvent) => {
+      if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < 3) return;
+      host.dataset.dockedRight = "false";
+      host.dataset.fullHeight = "false";
       const left = clamp(
         startLeft + moveEvent.clientX - startX,
         8,
@@ -310,6 +412,7 @@ function bindFloatingPanelInteractions(host, shadow) {
       titlebar.removeEventListener("pointermove", move);
       titlebar.removeEventListener("pointerup", finish);
       titlebar.removeEventListener("pointercancel", finish);
+      updateNoteOverlayLayout();
       scheduleFloatingPanelStateSave();
     };
     titlebar.addEventListener("pointermove", move);
@@ -325,22 +428,25 @@ function bindFloatingPanelInteractions(host, shadow) {
     const startWidth = rect.width;
     const startLeft = rect.left;
     const move = (moveEvent) => {
-      const maxWidth = Math.max(296, window.innerWidth - 24);
+      const maxWidth = Math.max(1, window.innerWidth - 24);
       const minWidth = Math.min(480, maxWidth);
       const width = clamp(
         startWidth + startX - moveEvent.clientX,
         minWidth,
         maxWidth
       );
-      const left = clamp(startLeft + startWidth - width, 8, window.innerWidth - width - 8);
-      host.style.right = "auto";
-      host.style.left = `${left}px`;
+      if (host.dataset.dockedRight !== "true") {
+        const left = clamp(startLeft + startWidth - width, 8, window.innerWidth - width - 8);
+        host.style.left = `${left}px`;
+      }
       host.style.width = `${width}px`;
+      host.dataset.expandedWidth = String(width);
     };
     const finish = () => {
       resizeWidthHandle.removeEventListener("pointermove", move);
       resizeWidthHandle.removeEventListener("pointerup", finish);
       resizeWidthHandle.removeEventListener("pointercancel", finish);
+      updateNoteOverlayLayout();
       scheduleFloatingPanelStateSave();
     };
     resizeWidthHandle.addEventListener("pointermove", move);
@@ -356,6 +462,7 @@ function bindFloatingPanelInteractions(host, shadow) {
     const startHeight = rect.height;
     const move = (moveEvent) => {
       const maxHeight = Math.max(320, window.innerHeight - rect.top - 8);
+      host.dataset.fullHeight = "false";
       const minHeight = Math.min(420, maxHeight);
       const height = clamp(
         startHeight + moveEvent.clientY - startY,
@@ -393,6 +500,7 @@ function scheduleFloatingPanelStateSave() {
       ?.classList.contains("minimized");
     persistFloatingPanelState({
       open: !floatingPanel.hidden,
+      fullHeight: floatingPanel.dataset.fullHeight === "true",
       width: Math.round(minimized
         ? Number(floatingPanel.dataset.expandedWidth) || 640
         : rect.width),
@@ -400,7 +508,7 @@ function scheduleFloatingPanelStateSave() {
         ? Number(floatingPanel.dataset.expandedHeight) || 720
         : rect.height),
       top: Math.round(minimized
-        ? Number(floatingPanel.dataset.expandedTop) || 64
+        ? Number(floatingPanel.dataset.expandedTop) || 0
         : rect.top),
       left: Math.round(minimized
         ? Number(floatingPanel.dataset.expandedLeft) || 20
@@ -416,7 +524,7 @@ async function persistFloatingPanelState(patch) {
   await chrome.storage.local.set({
     floatingPanelState: {
       ...(stored.floatingPanelState || {}),
-      layoutVersion: 4,
+      layoutVersion: 5,
       ...patch
     }
   });
@@ -432,8 +540,9 @@ function keepFloatingPanelInViewport() {
   const minimized = floatingPanel.shadowRoot
     ?.querySelector(".window")
     ?.classList.contains("minimized");
-  const maxWidth = Math.max(296, window.innerWidth - 24);
-  const maxHeight = Math.max(320, window.innerHeight - 24);
+  const maxWidth = Math.max(1, window.innerWidth - 24);
+  const fullHeight = floatingPanel.dataset.fullHeight === "true";
+  const maxHeight = fullHeight ? window.innerHeight : Math.max(320, window.innerHeight - 24);
   if (minimized) {
     floatingPanel.style.width = "34px";
     floatingPanel.style.height = "34px";
@@ -454,17 +563,18 @@ function keepFloatingPanelInViewport() {
     }
     return;
   }
-  const width = Math.min(rect.width, maxWidth);
-  const expandedHeight = Math.min(
+  const dockedRight = floatingPanel.dataset.dockedRight === "true";
+  const width = Math.min(dockedRight ? Number(floatingPanel.dataset.expandedWidth) || rect.width : rect.width, maxWidth);
+  const expandedHeight = fullHeight ? maxHeight : Math.min(
     Number(floatingPanel.dataset.expandedHeight) || rect.height,
     maxHeight
   );
-  const height = minimized ? 46 : expandedHeight;
+  const height = expandedHeight;
   floatingPanel.style.width = `${width}px`;
   floatingPanel.style.height = `${height}px`;
-  floatingPanel.style.right = "auto";
-  floatingPanel.style.left = `${clamp(rect.left, 8, window.innerWidth - width - 8)}px`;
-  floatingPanel.style.top = `${clamp(rect.top, 8, window.innerHeight - Math.min(height, 54))}px`;
+  floatingPanel.style.right = dockedRight ? "0px" : "auto";
+  floatingPanel.style.left = dockedRight ? "auto" : `${clamp(rect.left, 8, window.innerWidth - width - 8)}px`;
+  floatingPanel.style.top = fullHeight ? "0px" : `${clamp(rect.top, 8, window.innerHeight - Math.min(height, 54))}px`;
   floatingPanel.dataset.expandedHeight = String(expandedHeight);
   scheduleFloatingPanelStateSave();
 }
@@ -556,6 +666,289 @@ async function seekVideo(seconds) {
   return { ok: true, seconds: Number(video.currentTime) || safeTarget };
 }
 
+async function prepareCollageFrame(seconds) {
+  const result = await seekVideo(seconds);
+  const video = findVideo();
+  if (!video) throw createError("VIDEO_NOT_FOUND", "没有找到视频播放器。");
+  const rect = video.getBoundingClientRect();
+  const fullyVisible = rect.top >= 0 && rect.left >= 0 &&
+    rect.bottom <= window.innerHeight && rect.right <= window.innerWidth;
+  if (!fullyVisible) {
+    video.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" });
+    await new Promise((resolve) => window.setTimeout(resolve, 350));
+  }
+  try {
+    await video.play();
+  } catch {
+    // 浏览器阻止自动播放时仍保留已完成的时间跳转。
+  }
+  reportPlaybackTime(true);
+  return {
+    ...result,
+    paused: video.paused,
+    seconds: Number(video.currentTime) || Number(seconds) || 0
+  };
+}
+
+async function prepareVideoCapture() {
+  const video = findVideo();
+  if (!video) throw createError("VIDEO_NOT_FOUND", "没有找到视频播放器。");
+  const rect = video.getBoundingClientRect();
+  const tolerance = 2;
+  if (
+    rect.width < 160 || rect.height < 90 ||
+    rect.top < -tolerance || rect.left < -tolerance ||
+    rect.bottom > window.innerHeight + tolerance ||
+    rect.right > window.innerWidth + tolerance
+  ) {
+    throw createError(
+      "VIDEO_NOT_VISIBLE",
+      "请先让完整播放器出现在页面可见区域，再重新截图。"
+    );
+  }
+  if (floatingPanel?.isConnected) {
+    panelVisibilityBeforeCapture = floatingPanel.style.visibility;
+    panelOpacityBeforeCapture = floatingPanel.style.opacity;
+    panelPointerEventsBeforeCapture = floatingPanel.style.pointerEvents;
+    floatingPanel.style.opacity = "0";
+    floatingPanel.style.pointerEvents = "none";
+  }
+  if (noteOverlay?.isConnected) {
+    noteOverlayVisibilityBeforeCapture = noteOverlay.style.visibility;
+    noteOverlay.style.visibility = "hidden";
+  }
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  return {
+    ok: true,
+    videoRect: {
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height
+    },
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight
+  };
+}
+
+function restorePanelAfterCapture() {
+  if (floatingPanel?.isConnected) {
+    floatingPanel.style.visibility = panelVisibilityBeforeCapture;
+    floatingPanel.style.opacity = panelOpacityBeforeCapture;
+    floatingPanel.style.pointerEvents = panelPointerEventsBeforeCapture;
+  }
+  if (noteOverlay?.isConnected) {
+    noteOverlay.style.visibility = noteOverlayVisibilityBeforeCapture;
+  }
+  panelVisibilityBeforeCapture = "";
+  panelOpacityBeforeCapture = "";
+  panelPointerEventsBeforeCapture = "";
+  noteOverlayVisibilityBeforeCapture = "";
+}
+
+async function prepareVideoClipRecording(message = {}) {
+  const from = Number(message.from);
+  const to = Number(message.to);
+  const recordingId = String(message.recordingId || "");
+  if (!recordingId || !Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to <= from) {
+    throw createError("INVALID_CLIP_RANGE", "视频切片的开始或结束时间无效。");
+  }
+  cancelVideoClipRecording();
+  let video = findVideo();
+  if (!video) video = await waitForVideo(4000);
+  if (!video) throw createError("VIDEO_NOT_FOUND", "没有找到视频播放器，请等待播放器加载后重试。");
+  if (isVideoFullscreen(video)) {
+    throw createError("FULLSCREEN_NOT_SUPPORTED", "请先退出全屏，再使用普通或剧场模式录制。");
+  }
+  attachPlaybackObserver(video);
+  if (video.readyState === 0) {
+    await waitForEvent(video, "loadedmetadata", 4000).catch(() => {});
+  }
+  const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : to;
+  if (from >= duration || to > duration + 1) {
+    throw createError("INVALID_CLIP_RANGE", "录制区间超出了当前视频时长。");
+  }
+  video.pause();
+  video.currentTime = Math.min(from, Math.max(0, duration - 0.05));
+  await Promise.race([
+    waitForEvent(video, "seeked", 2500),
+    new Promise((resolve) => window.setTimeout(resolve, 300))
+  ]).catch(() => {});
+  video.pause();
+  if (Math.abs((Number(video.currentTime) || 0) - from) > 0.35) {
+    video.currentTime = from;
+    await new Promise((resolve) => window.setTimeout(resolve, 120));
+  }
+  const context = await prepareVideoCapture();
+  activeVideoClipRecording = {
+    recordingId,
+    video,
+    from,
+    to,
+    cancelMonitor: null,
+    lastSeconds: Number(video.currentTime) || from,
+    lastProgressAt: Date.now()
+  };
+  reportPlaybackTime(true);
+  return {
+    ...context,
+    seconds: Number(video.currentTime) || from,
+    muted: video.muted || video.volume <= 0
+  };
+}
+
+async function startVideoClipPlayback(message = {}) {
+  const recordingId = String(message.recordingId || "");
+  const state = activeVideoClipRecording;
+  if (!state || state.recordingId !== recordingId) {
+    throw createError("RECORDING_NOT_READY", "录制区间尚未准备完成，请重新开始录制。");
+  }
+  try {
+    await state.video.play();
+  } catch {
+    cancelVideoClipRecording(recordingId);
+    throw createError("PLAYBACK_BLOCKED", "浏览器阻止了自动播放，请先手动播放一次视频后重试。");
+  }
+  state.lastSeconds = Number(state.video.currentTime) || state.from;
+  state.lastProgressAt = Date.now();
+  monitorVideoClipPlayback(state);
+  showVideoClipRecordingControl(state);
+  reportPlaybackTime(true);
+  return { ok: true, seconds: Number(state.video.currentTime) || state.from };
+}
+
+function monitorVideoClipPlayback(state) {
+  if (activeVideoClipRecording !== state) return;
+  const seconds = Number(state.video.currentTime) || 0;
+  if (seconds > state.lastSeconds + 0.01) {
+    state.lastSeconds = seconds;
+    state.lastProgressAt = Date.now();
+  }
+  if (state.video.ended) {
+    finishVideoClipPlayback(state, true);
+    return;
+  }
+  if (state.video.paused && Date.now() - state.lastProgressAt > 3000) {
+    finishVideoClipPlayback(state, false, "视频播放中断，已提前停止录制。");
+    return;
+  }
+  if (typeof state.video.requestVideoFrameCallback === "function") {
+    const handle = state.video.requestVideoFrameCallback(() => monitorVideoClipPlayback(state));
+    state.cancelMonitor = () => state.video.cancelVideoFrameCallback?.(handle);
+  } else {
+    const handle = window.requestAnimationFrame(() => monitorVideoClipPlayback(state));
+    state.cancelMonitor = () => window.cancelAnimationFrame(handle);
+  }
+}
+
+function finishVideoClipPlayback(state, completed, message = "") {
+  if (activeVideoClipRecording !== state) return;
+  state.cancelMonitor?.();
+  state.video.pause();
+  activeVideoClipRecording = null;
+  removeVideoClipRecordingControl();
+  restorePanelAfterCapture();
+  reportPlaybackTime(true);
+  safeRuntimeSend({
+    type: "VIDEO_CLIP_RECORDING_ENDED",
+    recordingId: state.recordingId,
+    completed,
+    seconds: Number(state.video.currentTime) || state.to,
+    message
+  });
+}
+
+function cancelVideoClipRecording(recordingId = "") {
+  const state = activeVideoClipRecording;
+  if (state && recordingId && state.recordingId !== String(recordingId)) return;
+  if (state) {
+    state.cancelMonitor?.();
+    state.video.pause();
+    activeVideoClipRecording = null;
+    removeVideoClipRecordingControl();
+    reportPlaybackTime(true);
+  }
+  removeVideoClipRecordingControl();
+  restorePanelAfterCapture();
+}
+
+function isVideoFullscreen(video) {
+  if (document.fullscreenElement || document.webkitFullscreenElement || video.webkitDisplayingFullscreen) {
+    return true;
+  }
+  const rect = video.getBoundingClientRect();
+  return rect.width >= window.innerWidth * 0.96 && rect.height >= window.innerHeight * 0.9;
+}
+
+function showVideoClipRecordingControl(state) {
+  removeVideoClipRecordingControl();
+  const rect = state.video.getBoundingClientRect();
+  const width = 138;
+  const height = 42;
+  const gap = 10;
+  let left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width));
+  let top;
+  if (window.innerHeight - rect.bottom >= height + gap) {
+    top = rect.bottom + gap;
+  } else if (rect.top >= height + gap) {
+    top = rect.top - height - gap;
+  } else if (window.innerWidth - rect.right >= width + gap) {
+    left = rect.right + gap;
+    top = Math.max(8, Math.min(window.innerHeight - height - 8, rect.top));
+  } else {
+    left = Math.max(8, rect.left - width - gap);
+    top = Math.max(8, Math.min(window.innerHeight - height - 8, rect.top));
+  }
+
+  const host = document.createElement("div");
+  host.id = "podcast-reader-recording-control";
+  host.style.cssText = [
+    "position:fixed",
+    `left:${Math.round(left)}px`,
+    `top:${Math.round(top)}px`,
+    `width:${width}px`,
+    `height:${height}px`,
+    "z-index:2147483647"
+  ].join(";");
+  const shadow = host.attachShadow({ mode: "open" });
+  shadow.innerHTML = `
+    <style>
+      :host{all:initial}
+      button{width:138px;height:42px;padding:0 14px;color:#fff;border:0;border-radius:21px;background:#a8433b;box-shadow:0 7px 22px #0f183d38;cursor:pointer;font:700 13px/1 "PingFang SC","Microsoft YaHei",sans-serif}
+      button:hover{background:#91372f}
+      button:disabled{cursor:wait;opacity:.72}
+    </style>
+    <button type="button" aria-label="结束录制">■ 结束录制</button>`;
+  const button = shadow.querySelector("button");
+  button.addEventListener("click", async () => {
+    if (activeVideoClipRecording !== state || button.disabled) return;
+    button.disabled = true;
+    button.dataset.pending = "true";
+    button.textContent = "正在结束…";
+    state.cancelMonitor?.();
+    state.cancelMonitor = null;
+    state.video.pause();
+    reportPlaybackTime(true);
+    const response = await safeRuntimeSend({
+      type: "VIDEO_CLIP_FINISH_REQUEST",
+      recordingId: state.recordingId
+    });
+    if (!response?.ok && activeVideoClipRecording === state) {
+      button.dataset.pending = "false";
+      button.disabled = false;
+      button.textContent = "■ 结束录制";
+      button.title = response?.error?.message || "无法结束录制";
+    }
+  });
+  document.documentElement.append(host);
+  videoClipRecordingControl = host;
+}
+
+function removeVideoClipRecordingControl() {
+  videoClipRecordingControl?.remove();
+  videoClipRecordingControl = null;
+}
+
 function waitForVideo(timeoutMs) {
   return new Promise((resolve) => {
     const existing = findVideo();
@@ -608,6 +1001,7 @@ function attachPlaybackObserver(video) {
   }
   observedVideo = video;
   lastReportedTick = -1;
+  lastReportedSeconds = -1;
   for (const event of ["timeupdate", "play", "seeked", "loadedmetadata"]) {
     observedVideo.addEventListener(event, reportPlaybackTime);
   }
@@ -618,15 +1012,20 @@ function attachPlaybackObserver(video) {
 function reportPlaybackTime(force = false) {
   const video = observedVideo || findVideo();
   if (!video) return;
-  const playbackTick = Math.floor((Number(video.currentTime) || 0) * 4);
-  if (!force && playbackTick === lastReportedTick) return;
+  const seconds = Number(video.currentTime) || 0;
+  const playbackTick = Math.floor(seconds * 4);
+  if (force !== true && force?.type !== "seeked" && playbackTick === lastReportedTick) return;
   lastReportedTick = playbackTick;
   safeRuntimeSend({
     type: "PLAYBACK_TIME",
-    seconds: Number(video.currentTime) || 0,
+    seconds,
     duration: Number.isFinite(video.duration) ? video.duration : null
   });
-  updateOverlayTime(video.currentTime);
+  const displaySeconds = Math.floor(seconds);
+  if (displaySeconds !== lastReportedSeconds) {
+    lastReportedSeconds = displaySeconds;
+    updateOverlayTime(seconds);
+  }
 }
 
 function findPlayerContainer(video) {
@@ -639,18 +1038,29 @@ function ensureNoteOverlay() {
   const video = observedVideo || findVideo();
   const container = findPlayerContainer(video);
   if (!video || !container) return;
-  for (const duplicate of document.querySelectorAll("#podcast-reader-note-overlay")) {
-    if (duplicate !== noteOverlay) duplicate.remove();
+  const containerChanged = noteOverlayContainer !== container;
+  if (containerChanged) {
+    removeLegacyVideoNoteControls(container);
+    noteOverlayContainer = container;
+    noteOverlayResizeObserver?.disconnect();
+    if (typeof ResizeObserver === "function") {
+      noteOverlayResizeObserver ??= new ResizeObserver(() => updateNoteOverlayLayout());
+      noteOverlayResizeObserver.observe(container);
+    }
   }
-  removeLegacyVideoNoteControls(container);
-  if (noteOverlay?.isConnected && noteOverlay.parentElement === container) {
-    updateNoteOverlayLayout();
+  if (noteOverlay) {
+    const moved = mountNoteOverlay();
+    if (moved || containerChanged) updateNoteOverlayLayout(moved);
     return;
   }
-  noteOverlay?.remove();
 
+  const host = document.createElement("div");
+  host.id = "podcast-reader-note-overlay";
+  host.style.cssText = "all:initial;position:fixed;z-index:2147483646;display:block;width:max-content;max-width:calc(100% - 12px);pointer-events:auto;color-scheme:light";
+  const shadow = host.attachShadow({ mode: "open" });
   const overlay = document.createElement("div");
   overlay.id = "podcast-reader-note-overlay";
+  shadow.append(overlay);
   overlay.innerHTML = `
     <div class="podcast-help-control">
       <div class="podcast-help-trigger-wrap">
@@ -666,6 +1076,7 @@ function ensureNoteOverlay() {
       <strong>记录当前时间点</strong>
       <textarea rows="3" maxlength="1000" placeholder="写下此刻的想法…"></textarea>
       <div><button type="button" data-action="cancel">取消</button><button type="submit" data-action="submit">保存</button></div>
+      <p class="podcast-help-cost" hidden></p>
       <small aria-live="polite"></small>
     </form>
     <article class="podcast-help-answer" hidden>
@@ -675,7 +1086,8 @@ function ensureNoteOverlay() {
     </article>`;
   const style = document.createElement("style");
   style.textContent = `
-    #podcast-reader-note-overlay{--answer-width:320px;--answer-max-height:240px;position:absolute;right:14px;top:14px;z-index:2147483646;display:flex;max-width:calc(100% - 28px);flex-direction:column;align-items:flex-end;gap:7px;font:13px/1.48 "PingFang SC","Microsoft YaHei",sans-serif;color:#1f2f63;pointer-events:auto}
+    :host([hidden]){display:none!important}
+    #podcast-reader-note-overlay{position:relative;display:flex;max-width:100%;flex-direction:column;align-items:flex-end;gap:7px;font:13px/1.48 "PingFang SC","Microsoft YaHei",sans-serif;color:#1f2f63;pointer-events:auto}
     #podcast-reader-note-overlay *{box-sizing:border-box}
     #podcast-reader-note-overlay [hidden]{display:none!important}
     #podcast-reader-note-overlay .podcast-help-control{display:flex;flex-direction:column;align-items:flex-end;gap:6px}
@@ -684,19 +1096,23 @@ function ensureNoteOverlay() {
     #podcast-reader-note-overlay.idle .podcast-help-trigger{opacity:.38}
     #podcast-reader-note-overlay.dragging .podcast-help-trigger{cursor:grabbing}
     #podcast-reader-note-overlay .podcast-help-trigger:hover,#podcast-reader-note-overlay .podcast-help-trigger:focus-visible{color:#23366f;background:#e7dc8b;outline:2px solid #fffdf3;outline-offset:2px}
-    #podcast-reader-note-overlay .podcast-help-label{position:absolute;right:42px;top:50%;padding:7px 10px;color:#1f2f63;border:1px solid #23366f55;border-radius:4px;background:#fffdf3;box-shadow:0 5px 16px #0004;font-size:12px;font-weight:700;opacity:0;pointer-events:none;transform:translate(8px,-50%);transition:opacity .14s ease,transform .14s ease;white-space:nowrap}
-    #podcast-reader-note-overlay .podcast-help-control:hover .podcast-help-label,#podcast-reader-note-overlay .podcast-help-control:focus-within .podcast-help-label{opacity:1;transform:translate(0,-50%)}
-    #podcast-reader-note-overlay .podcast-help-actions{display:flex;gap:6px;padding:6px;border:1px solid #23366f55;border-radius:5px;background:#fffdf3;box-shadow:0 8px 24px #0005;opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-5px);transition:opacity .14s ease,transform .14s ease}
-    #podcast-reader-note-overlay .podcast-help-control:hover .podcast-help-actions,#podcast-reader-note-overlay .podcast-help-control:focus-within .podcast-help-actions{opacity:1;visibility:visible;pointer-events:auto;transform:none}
+    #podcast-reader-note-overlay .podcast-help-label{position:absolute;right:42px;top:50%;padding:7px 10px;color:#1f2f63;border:1px solid #23366f55;border-radius:4px;background:#fffdf3;box-shadow:0 5px 16px #0004;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-50%);white-space:nowrap}
+    #podcast-reader-note-overlay .podcast-help-control.menu-open .podcast-help-label{opacity:1;visibility:visible;pointer-events:auto}
+    #podcast-reader-note-overlay .podcast-help-actions{display:flex;gap:6px;padding:6px;border:1px solid #23366f55;border-radius:5px;background:#fffdf3;box-shadow:0 8px 24px #0005;opacity:0;visibility:hidden;pointer-events:none}
+    #podcast-reader-note-overlay .podcast-help-control.menu-open .podcast-help-actions{opacity:1;visibility:visible;pointer-events:auto}
     #podcast-reader-note-overlay .podcast-help-actions button{padding:7px 10px;color:#1f2f63;border:1px solid #c8c2a8;border-radius:3px;background:#f7f3df;cursor:pointer;font:700 13px/1.3 "PingFang SC","Microsoft YaHei",sans-serif}
     #podcast-reader-note-overlay .podcast-help-actions button:hover{color:#f7f3df;border-color:#23366f;background:#23366f}
-    #podcast-reader-note-overlay .podcast-help-editor{width:min(var(--answer-width),100%);padding:11px;border:1px solid #23366f66;border-radius:6px;background:#fffdf3;box-shadow:0 12px 36px #0007}
+    #podcast-reader-note-overlay .podcast-help-editor{width:var(--answer-width,320px);max-width:100%;margin:0;padding:11px;border:1px solid #23366f66;border-radius:8px;background:#fffdf3;box-shadow:0 12px 36px #0007}
+    #podcast-reader-note-overlay.editing{width:var(--answer-width,320px)}
+    #podcast-reader-note-overlay.editing .podcast-help-actions{display:none}
+    #podcast-reader-note-overlay.editing .podcast-help-label{opacity:1;visibility:visible;pointer-events:auto}
     #podcast-reader-note-overlay textarea{width:100%;margin:9px 0;padding:9px;color:#1f2f63;border:1px solid #c8c2a8;border-radius:4px;background:#fffdf3;resize:vertical;font:inherit}
     #podcast-reader-note-overlay .podcast-help-editor>div{display:flex;justify-content:flex-end;gap:7px}
     #podcast-reader-note-overlay .podcast-help-editor button{padding:6px 10px;color:#1f2f63;border:1px solid #c8c2a8;border-radius:3px;background:#f7f3df;cursor:pointer}
     #podcast-reader-note-overlay [data-action=submit]{color:#f7f3df!important;border-color:#23366f!important;background:#23366f!important}
     #podcast-reader-note-overlay small{display:block;margin-top:6px;color:#746f60}
-    #podcast-reader-note-overlay .podcast-help-answer{width:min(var(--answer-width),100%);max-height:var(--answer-max-height);padding:11px;color:#1f2f63;border:1px solid #23366f66;border-radius:6px;background:#fffdf3;box-shadow:0 12px 36px #0008;overflow:auto}
+    #podcast-reader-note-overlay .podcast-help-cost{margin:7px 0 0;color:#746f60;font-size:12px;text-align:right;font-variant-numeric:tabular-nums}
+    #podcast-reader-note-overlay .podcast-help-answer{width:min(var(--answer-width),100%);max-height:var(--answer-max-height);padding:11px;color:#1f2f63;border:1px solid #23366f66;border-radius:6px;background:#fffdf3;box-shadow:0 12px 36px #0008;overflow:auto;overscroll-behavior:contain}
     #podcast-reader-note-overlay .podcast-help-answer>div:first-child{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:7px;border-bottom:1px solid #23366f22}
     #podcast-reader-note-overlay .podcast-help-answer [data-action=close-answer]{width:25px;height:25px;padding:0;color:#746f60;border:0;background:transparent;cursor:pointer;font-size:18px}
     #podcast-reader-note-overlay .podcast-help-answer p{margin:9px 0 0;white-space:pre-wrap}
@@ -704,32 +1120,14 @@ function ensureNoteOverlay() {
     #podcast-reader-note-overlay .podcast-help-references:empty{display:none}
     #podcast-reader-note-overlay .podcast-help-references button,#podcast-reader-note-overlay .podcast-help-references a{padding:4px 6px;color:#23366f;border:1px solid #23366f33;border-radius:3px;background:#f7f3df;cursor:pointer;font:700 11px/1.3 "PingFang SC","Microsoft YaHei",sans-serif;text-decoration:none}
     #podcast-reader-note-overlay .podcast-help-references a{color:#a8433b;border-color:#a8433b44}
-    #podcast-reader-note-overlay.fullscreen{right:20px;top:20px;font-size:14px}
+    #podcast-reader-note-overlay.fullscreen{font-size:14px}
     #podcast-reader-note-overlay.fullscreen .podcast-help-trigger{width:34px;height:34px}
-    @media (max-height:520px){#podcast-reader-note-overlay{right:10px;top:10px}}
     @media (prefers-reduced-motion:reduce){#podcast-reader-note-overlay .podcast-help-label,#podcast-reader-note-overlay .podcast-help-actions{transition:none}}
   `;
   overlay.prepend(style);
-  if (getComputedStyle(container).position === "static") {
-    container.style.position = "relative";
-  }
-  container.append(overlay);
-  noteOverlay = overlay;
-  if (noteOverlayPosition) {
-    const triggerLeft = clamp(
-      noteOverlayPosition.x * container.clientWidth,
-      4,
-      Math.max(4, container.clientWidth - 38)
-    );
-    const triggerTop = clamp(
-      noteOverlayPosition.y * container.clientHeight,
-      4,
-      Math.max(4, container.clientHeight - 38)
-    );
-    overlay.style.right = `${Math.max(4, container.clientWidth - triggerLeft - 34)}px`;
-    overlay.style.top = `${triggerTop}px`;
-  }
-  for (const eventName of ["click", "dblclick", "pointerdown", "mousedown"]) {
+  noteOverlay = host;
+  mountNoteOverlay();
+  for (const eventName of ["click", "dblclick", "pointerdown", "pointerup", "mousedown", "mouseup", "keydown", "keyup", "keypress", "input", "beforeinput", "compositionstart", "compositionupdate", "compositionend"]) {
     overlay.addEventListener(eventName, (event) => event.stopPropagation());
   }
 
@@ -739,17 +1137,47 @@ function ensureNoteOverlay() {
   const editor = overlay.querySelector(".podcast-help-editor");
   const textarea = overlay.querySelector("textarea");
   const message = overlay.querySelector("small");
+  const questionCost = overlay.querySelector(".podcast-help-cost");
+  questionCost.textContent = globalThis.VideoMindCosts?.formatEstimate("question") || "";
+  questionCost.title = globalThis.VideoMindCosts?.basis || "";
   const editorTitle = editor.querySelector("strong");
   const submitButton = editor.querySelector('[data-action="submit"]');
   const answerCard = overlay.querySelector(".podcast-help-answer");
   const answerText = answerCard.querySelector("p");
   const references = answerCard.querySelector(".podcast-help-references");
+  let editorMode = null;
+  let editorSeconds = 0;
+  let editorRevision = 0;
+  let submitting = false;
+  // Keep one menu state across the trigger, timestamp and action buttons.
+  // A short leave delay bridges small gaps without hover/transform feedback.
+  let menuCloseTimer = null;
+  const setMenuOpen = open => {
+    window.clearTimeout(menuCloseTimer);
+    if (editorMode) open = false;
+    control.classList.toggle("menu-open", open);
+    trigger.setAttribute("aria-expanded", String(open));
+  };
+  const scheduleMenuClose = () => {
+    window.clearTimeout(menuCloseTimer);
+    menuCloseTimer = window.setTimeout(() => {
+      if (!control.matches(":hover") && !control.contains(shadow.activeElement)) setMenuOpen(false);
+    }, 200);
+  };
+  control.addEventListener("pointerenter", () => setMenuOpen(true));
+  control.addEventListener("pointerleave", scheduleMenuClose);
+  control.addEventListener("focusin", () => setMenuOpen(true));
+  control.addEventListener("focusout", scheduleMenuClose);
+  control.addEventListener("keydown", event => {
+    if (event.key === "Escape") { event.stopPropagation(); setMenuOpen(false); }
+  });
   let questionDragMoved = false;
   trigger.addEventListener("pointerdown", (event) => {
+    if (editorMode) return;
     event.preventDefault();
     event.stopPropagation();
     trigger.setPointerCapture(event.pointerId);
-    const containerRect = container.getBoundingClientRect();
+    const containerRect = noteOverlayContainer.getBoundingClientRect();
     const triggerRect = trigger.getBoundingClientRect();
     const startX = event.clientX;
     const startY = event.clientY;
@@ -765,12 +1193,11 @@ function ensureNoteOverlay() {
       if (!questionDragMoved) return;
       const left = clamp(startLeft + deltaX, 4, Math.max(4, containerRect.width - 38));
       const top = clamp(startTop + deltaY, 4, Math.max(4, containerRect.height - 38));
-      overlay.style.right = `${Math.max(4, containerRect.width - left - 34)}px`;
-      overlay.style.top = `${top}px`;
       noteOverlayPosition = {
         x: left / Math.max(1, containerRect.width),
         y: top / Math.max(1, containerRect.height)
       };
+      updateNoteOverlayLayout();
     };
     const finish = () => {
       trigger.removeEventListener("pointermove", move);
@@ -782,37 +1209,60 @@ function ensureNoteOverlay() {
     trigger.addEventListener("pointerup", finish);
     trigger.addEventListener("pointercancel", finish);
   });
-  trigger.addEventListener("click", (event) => event.stopPropagation());
+  trigger.addEventListener("click", event => {
+    event.stopPropagation();
+    if (!questionDragMoved) setMenuOpen(true);
+  });
   for (const modeButton of actions.querySelectorAll("[data-mode]")) {
     modeButton.addEventListener("click", () => {
+      if (editorMode) { textarea.focus({ preventScroll: true }); return; }
       const mode = modeButton.dataset.mode;
+      editorMode = mode;
+      editorSeconds = Number((findVideo() || observedVideo)?.currentTime) || 0;
+      editorRevision++;
+      overlay.classList.add("editing");
+      overlay.classList.remove("idle");
       editor.dataset.mode = mode;
-      editorTitle.textContent = mode === "ask" ? "对此刻的谈话提问" : "记录当前时间点";
+      editorTitle.textContent = `${mode === "ask" ? "对此刻提问" : "记录笔记"} · ${formatTime(editorSeconds)}`;
+      overlay.querySelector("time").textContent = formatTime(editorSeconds);
       textarea.placeholder = mode === "ask"
         ? "例如：这里提到的电影《天与地》是什么？"
         : "写下此刻的想法…";
       submitButton.textContent = mode === "ask" ? "向 AI 提问" : "保存";
+      questionCost.hidden = mode !== "ask" || !questionCost.textContent;
       textarea.value = "";
       message.textContent = "";
-      trigger.setAttribute("aria-expanded", "false");
+      answerCard.hidden = true;
+      setMenuOpen(false);
+      host.hidden = false;
       editor.hidden = false;
-      textarea.focus();
+      textarea.focus({ preventScroll: true });
     });
   }
   overlay.querySelector('[data-action="cancel"]').addEventListener("click", () => {
+    editorRevision++;
+    editorMode = null;
+    submitting = false;
+    submitButton.disabled = false;
+    textarea.readOnly = false;
+    overlay.classList.remove("editing");
     editor.hidden = true;
     textarea.value = "";
     message.textContent = "";
+    updateOverlayTime(observedVideo?.currentTime);
+    updateNoteOverlayLayout();
   });
   editor.addEventListener("submit", async (event) => {
     event.preventDefault();
     event.stopPropagation();
     const text = textarea.value.trim();
-    if (!text) return;
-    const currentVideo = findVideo() || observedVideo || video;
-    const seconds = Number(currentVideo?.currentTime) || 0;
+    if (!text || submitting || !editorMode) return;
+    submitting = true;
+    const revision = editorRevision;
+    const seconds = editorSeconds;
     const mode = editor.dataset.mode || "note";
     submitButton.disabled = true;
+    textarea.readOnly = true;
     message.textContent = mode === "ask" ? "AI 正在结合当前谈话与外部资料回答…" : "正在保存…";
     const response = await safeRuntimeSend({
       type: mode === "ask" ? "ASK_PAGE_CONTEXT" : "SAVE_PAGE_NOTE",
@@ -820,21 +1270,30 @@ function ensureNoteOverlay() {
         ? { seconds, question: text }
         : { seconds, text }
     });
+    if (editorRevision !== revision || noteOverlay !== host) return;
+    submitting = false;
     submitButton.disabled = false;
+    textarea.readOnly = false;
     if (!response?.ok) {
       message.textContent = response?.error?.message || (mode === "ask" ? "回答失败" : "保存失败");
+      textarea.focus({ preventScroll: true });
       return;
     }
     if (mode === "ask") {
       renderPageAnswer(response.answer, answerText, references);
       answerCard.hidden = false;
+      editorMode = null;
+      overlay.classList.remove("editing");
       editor.hidden = true;
       textarea.value = "";
       message.textContent = "";
+      updateOverlayTime(observedVideo?.currentTime);
+      updateNoteOverlayLayout();
       return;
     }
     message.textContent = `已保存 ${formatTime(seconds)}`;
     textarea.value = "";
+    textarea.focus({ preventScroll: true });
   });
   overlay.querySelector('[data-action="close-answer"]').addEventListener("click", () => {
     answerCard.hidden = true;
@@ -847,11 +1306,11 @@ function ensureNoteOverlay() {
   overlay.addEventListener("mouseleave", () => {
     window.clearTimeout(fadeOverlayTimer);
     fadeOverlayTimer = window.setTimeout(() => {
-      if (!overlay.matches(":hover")) overlay.classList.add("idle");
+      if (!editorMode && !overlay.matches(":hover")) overlay.classList.add("idle");
     }, 3000);
   });
   fadeOverlayTimer = window.setTimeout(() => {
-    if (!overlay.matches(":hover")) overlay.classList.add("idle");
+    if (!editorMode && !overlay.matches(":hover")) overlay.classList.add("idle");
   }, 3000);
   updateOverlayTime(video.currentTime);
   updateNoteOverlayLayout();
@@ -887,27 +1346,59 @@ function renderPageAnswer(answer, answerText, references) {
   }
 }
 
-function updateNoteOverlayLayout() {
+function mountNoteOverlay() {
+  // Player wrappers are replaced during playback. Keep the editor in a stable
+  // DOM location so replacing a player cannot blur or briefly hide its input.
+  const root = document.fullscreenElement || document.documentElement;
+  if (noteOverlay.parentElement === root) return false;
+  const focused = noteOverlay.shadowRoot.activeElement;
+  const selection = focused?.matches("textarea") ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
+  root.append(noteOverlay);
+  if (focused) focused.focus({ preventScroll: true });
+  if (selection) focused.setSelectionRange(...selection);
+  return true;
+}
+
+function updateNoteOverlayLayout(force = false) {
   if (!noteOverlay?.isConnected) return;
-  const container = noteOverlay.parentElement;
-  const rect = container?.getBoundingClientRect();
+  const overlay = noteOverlay.shadowRoot.querySelector("#podcast-reader-note-overlay");
+  const editing = overlay.classList.contains("editing");
+  if (editing && force !== true) return;
+  const rect = noteOverlayContainer?.getBoundingClientRect();
+  const viewportWidth = window.innerWidth;
+  const viewportHeight = window.innerHeight;
+  const visible = rect?.width && rect?.height && rect.right > 0 && rect.left < viewportWidth &&
+    rect.bottom > 0 && rect.top < viewportHeight;
+  noteOverlay.hidden = !editing && !visible;
   if (!rect?.width || !rect?.height) return;
   const fullscreen = Boolean(document.fullscreenElement);
-  const width = fullscreen
+  const defaultWidth = fullscreen
     ? clamp(rect.width * 0.32, 340, 480)
     : clamp(rect.width * 0.38, 260, 330);
   const maxHeight = fullscreen
     ? clamp(rect.height * 0.52, 260, 460)
     : clamp(rect.height * 0.42, 180, 280);
-  noteOverlay.classList.toggle("fullscreen", fullscreen);
-  noteOverlay.style.setProperty("--answer-width", `${Math.round(width)}px`);
-  noteOverlay.style.setProperty("--answer-max-height", `${Math.round(maxHeight)}px`);
+  const top = clamp(rect.top + (noteOverlayPosition ? rect.height * noteOverlayPosition.y : 14), 4, viewportHeight - 38);
+  let rightEdge = noteOverlayPosition ? rect.left + rect.width * noteOverlayPosition.x + 34 : rect.right - 14;
+  if (floatingPanel?.isConnected && !floatingPanel.hidden && floatingPanel.dataset.dockedRight === "true" &&
+      !floatingPanel.shadowRoot.querySelector(".minimized")) {
+    const panelLeft = floatingPanel.getBoundingClientRect().left;
+    if (panelLeft >= 68) rightEdge = Math.min(rightEdge, panelLeft - 8);
+  }
+  rightEdge = clamp(rightEdge, 38, viewportWidth - 4);
+  const width = Math.min(defaultWidth, rightEdge - 4);
+  overlay.classList.toggle("fullscreen", fullscreen);
+  for (const [property, value] of [["top", top], ["right", viewportWidth - rightEdge], ["--answer-width", width], ["--answer-max-height", maxHeight]]) {
+    const next = `${Math.round(value)}px`;
+    if (noteOverlay.style.getPropertyValue(property) !== next) noteOverlay.style.setProperty(property, next);
+  }
 }
 
 function updateOverlayTime(seconds) {
+  if (noteOverlay?.shadowRoot?.querySelector(".editing")) return;
   const formatted = formatTime(seconds);
-  for (const time of noteOverlay?.querySelectorAll("time") || []) {
-    time.textContent = formatted;
+  for (const time of noteOverlay?.shadowRoot?.querySelectorAll("time") || []) {
+    if (time.textContent !== formatted) time.textContent = formatted;
   }
 }
 
@@ -954,7 +1445,9 @@ function toFailure(error) {
 
 function connectToCurrentPlayer() {
   const video = findVideo();
-  if (video) attachPlaybackObserver(video);
+  if (!video) return;
+  if (video !== observedVideo) attachPlaybackObserver(video);
+  else if (findPlayerContainer(video) !== noteOverlayContainer) ensureNoteOverlay();
 }
 
 connectToCurrentPlayer();
@@ -973,22 +1466,29 @@ const handleFullscreenChange = () => {
     ensureNoteOverlay();
     if (floatingPanel?.isConnected) {
       const parent = document.fullscreenElement || document.documentElement;
-      parent.append(floatingPanel);
+      if (floatingPanel.parentElement !== parent) parent.append(floatingPanel);
       keepFloatingPanelInViewport();
     }
+    updateNoteOverlayLayout(true);
   }, 50);
 };
 document.addEventListener("fullscreenchange", handleFullscreenChange);
-window.addEventListener("resize", keepFloatingPanelInViewport);
-window.addEventListener("resize", updateNoteOverlayLayout);
+const handleWindowResize = () => {
+  keepFloatingPanelInViewport();
+  updateNoteOverlayLayout(true);
+};
+window.addEventListener("resize", handleWindowResize);
+window.addEventListener("scroll", updateNoteOverlayLayout, { passive: true });
 
 globalThis.__podcastReaderCleanup = () => {
+  cancelVideoClipRecording();
   window.clearInterval(playbackInterval);
   window.clearTimeout(floatingPanelSaveTimer);
   playerObserver.disconnect();
+  noteOverlayResizeObserver?.disconnect();
   document.removeEventListener("fullscreenchange", handleFullscreenChange);
-  window.removeEventListener("resize", keepFloatingPanelInViewport);
-  window.removeEventListener("resize", updateNoteOverlayLayout);
+  window.removeEventListener("resize", handleWindowResize);
+  window.removeEventListener("scroll", updateNoteOverlayLayout);
   chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
   if (observedVideo) {
     for (const event of ["timeupdate", "play", "seeked", "loadedmetadata"]) {
@@ -996,6 +1496,7 @@ globalThis.__podcastReaderCleanup = () => {
     }
   }
   noteOverlay?.remove();
+  noteOverlayContainer = null;
   floatingPanel?.remove();
 };
 })();
